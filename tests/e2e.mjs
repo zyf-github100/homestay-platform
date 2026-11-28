@@ -29,7 +29,7 @@ try {
   const checkOut = isoDate(1)
   const seededRoomTypes = await apiRequest(`/room-types?checkIn=${checkIn}&checkOut=${checkOut}&guests=2`)
   const selectedRoomType = seededRoomTypes.data?.[0]
-  assert(selectedRoomType?.availableCount >= 2, 'the first seeded room type needs two available rooms for change-room E2E')
+  assert(selectedRoomType?.availableCount >= 2, 'the first seeded room type needs two available rooms for the multi-room stay')
 
   const user = await browser.newPage()
   await user.goto(userUrl, { waitUntil: 'networkidle' })
@@ -45,6 +45,7 @@ try {
   const roomCard = user.locator('.room-card').filter({ hasText: selectedRoomType.name }).first()
   await roomCard.getByRole('button', { name: /立即预订/ }).waitFor()
   await roomCard.getByRole('button', { name: /立即预订/ }).click()
+  await user.locator('#booking-quantity').fill('2')
   await user.locator('#contact-name').fill('端到端用户')
   await user.locator('#contact-phone').fill('13500000000')
   await user.getByRole('button', { name: '进入支付' }).click()
@@ -74,13 +75,18 @@ try {
 
   const result = { user: true, admin: false, flow: ['login', 'book', 'pay', 'guest-crud'] }
   if (process.env.E2E_ADMIN_USERNAME && process.env.E2E_ADMIN_PASSWORD) {
+    const staff = await apiRequest('/auth/login', { method: 'POST', body: JSON.stringify({
+      username: process.env.E2E_ADMIN_USERNAME, password: process.env.E2E_ADMIN_PASSWORD,
+    }) })
+    const replacementRoomNo = `E2E-${Date.now()}`
+    await apiRequest('/admin/rooms', { method: 'POST', headers: { Authorization: `Bearer ${staff.data.token}` },
+      body: JSON.stringify({ roomTypeId: selectedRoomType.id, roomNo: replacementRoomNo, status: 'AVAILABLE' }),
+    })
     const admin = await browser.newPage()
     await admin.goto(adminUrl, { waitUntil: 'networkidle' })
     await admin.locator('input[autocomplete="username"]').fill(process.env.E2E_ADMIN_USERNAME)
     await admin.locator('input[autocomplete="current-password"]').fill(process.env.E2E_ADMIN_PASSWORD)
     await admin.getByRole('button', { name: /进入管理台/ }).click()
-    await admin.getByRole('button', { name: '实体房间' }).click()
-    await admin.locator('section').getByRole('heading', { name: '实体房间' }).waitFor()
     await admin.getByRole('button', { name: '订单管理' }).click()
     const orderRow = admin.locator('button.data-row.clickable').filter({ hasText: orderNo }).first()
     await orderRow.waitFor()
@@ -92,35 +98,57 @@ try {
     const matchingRooms = await assignSelect.locator('option').evaluateAll((options, roomTypeName) => options
       .filter((option) => option.textContent.includes(roomTypeName))
       .map((option) => ({ value: option.value, label: option.textContent.trim() })), selectedRoomType.name)
-    assert(matchingRooms.length >= 2, 'the admin console should expose two rooms of the booked type')
-    await assignSelect.selectOption(matchingRooms[0].value)
+    const bookedRooms = matchingRooms.filter((room) => !room.label.startsWith(replacementRoomNo)).slice(0, 2)
+    assert(bookedRooms.length === 2, 'the admin console should expose two rooms of the booked type')
+    await assignSelect.selectOption(bookedRooms.map((room) => room.value))
     await orderDialog.getByRole('button', { name: '确认分房' }).click()
 
-    const stayCheckbox = orderDialog.locator('input[type="checkbox"]').first()
-    await stayCheckbox.check()
-    await orderDialog.getByRole('button', { name: '办理入住' }).click()
-    await orderDialog.locator('.detail-grid strong').first().filter({ hasText: '入住中' }).waitFor()
+    const status = orderDialog.locator('.detail-grid strong').first()
+    const [firstRoomNo, secondRoomNo] = bookedRooms.map((room) => room.label.split(' · ')[0])
+    const roomCheckbox = (roomNo, roomStatus) =>
+      orderDialog.getByRole('checkbox', { name: `${roomNo} · ${roomStatus}`, exact: true })
+    const checkInButton = orderDialog.getByRole('button', { name: '办理入住' })
+    const checkOutButton = orderDialog.getByRole('button', { name: '办理退房' })
+    await roomCheckbox(firstRoomNo, '待入住').check()
+    await checkInButton.click()
+    await status.filter({ hasText: '部分入住' }).waitFor()
 
-    const changeSelect = orderDialog.locator('.action-block select').first()
-    const replacementRooms = await changeSelect.locator('option').evaluateAll((options, roomTypeName) => options
-      .filter((option) => option.value && option.textContent.includes(roomTypeName))
-      .map((option) => option.value), selectedRoomType.name)
-    assert(replacementRooms.length >= 1, 'the admin console should expose an available replacement room')
-    await changeSelect.selectOption(replacementRooms[0])
+    // Leave the second room selected while checking out the first room.
+    await roomCheckbox(secondRoomNo, '待入住').check()
+    await roomCheckbox(firstRoomNo, '入住中').check()
+    admin.once('dialog', (dialog) => dialog.accept())
+    await checkOutButton.click()
+    await status.filter({ hasText: '部分退房' }).waitFor()
+    await checkInButton.click()
+    const secondOccupant = roomCheckbox(secondRoomNo, '入住中')
+    await secondOccupant.waitFor()
+    await status.filter({ hasText: '部分退房' }).waitFor()
+
+    await secondOccupant.check()
+    await orderDialog.getByLabel('换房到').selectOption({ label: `${replacementRoomNo} · ${selectedRoomType.name}` })
     await orderDialog.locator('input[placeholder="例如：客人申请换房"]').fill('端到端测试换房')
     await orderDialog.getByRole('button', { name: '提交换房' }).click()
+    const replacementOccupant = roomCheckbox(replacementRoomNo, '入住中')
+    await replacementOccupant.waitFor()
 
     const chargeAmount = orderDialog.locator('label').filter({ hasText: '费用金额' }).locator('input')
     await orderDialog.locator('input[placeholder="例如：MINIBAR"]').fill('TEST')
     await chargeAmount.fill('2')
     await orderDialog.locator('input[placeholder="例如：房内饮料"]').fill('端到端测试费用')
     await orderDialog.getByRole('button', { name: '登记附加费用' }).click()
+    await orderDialog.getByText('端到端测试费用', { exact: false }).waitFor()
 
     const collectAmount = orderDialog.locator('label').filter({ hasText: '收款金额' }).locator('input')
     await collectAmount.fill('2')
+    const paymentCollected = admin.waitForResponse((response) =>
+      response.url().endsWith('/admin/payments/collect') && response.request().method() === 'POST')
     await orderDialog.getByRole('button', { name: '登记收款' }).click()
-    await orderDialog.getByRole('button', { name: '办理退房' }).click()
-    await orderDialog.locator('.detail-grid strong').first().filter({ hasText: '已完成' }).waitFor()
+    assert((await paymentCollected).ok(), 'the extra charge must be collected before checkout')
+    await replacementOccupant.check()
+    admin.once('dialog', (dialog) => dialog.accept())
+    await checkOutButton.click()
+    await status.filter({ hasText: '已完成' }).waitFor()
+    await orderDialog.getByRole('button', { name: '关闭' }).click()
 
     await admin.getByRole('button', { name: '房务任务' }).click()
     await admin.getByText('退房后待清洁', { exact: true }).waitFor()

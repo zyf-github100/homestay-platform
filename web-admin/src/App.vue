@@ -56,6 +56,16 @@ const selectedOrder = ref(null)
 const selectedMediaRoomType = ref(null)
 const selectedRoomIds = ref([])
 const selectedStayRoomIds = ref([])
+const stayActionBusy = ref(false)
+const stayActionError = ref('')
+const activeStayStatuses = ['CONFIRMED', 'PARTIALLY_CHECKED_IN', 'CHECKED_IN', 'PARTIALLY_CHECKED_OUT']
+const stayActive = computed(() => activeStayStatuses.includes(selectedOrder.value?.status))
+const arrivalRooms = computed(() => (selectedOrder.value?.rooms || []).filter((room) => room.status === 'ASSIGNED'))
+const occupiedRooms = computed(() => (selectedOrder.value?.rooms || []).filter((room) => room.status === 'CHECKED_IN'))
+const selectedArrivals = computed(() => arrivalRooms.value.filter((room) => selectedStayRoomIds.value.includes(room.reservationRoomId)))
+const selectedOccupants = computed(() => occupiedRooms.value.filter((room) => selectedStayRoomIds.value.includes(room.reservationRoomId)))
+const replacementRooms = computed(() => rooms.value.filter((room) =>
+  room.status === 'AVAILABLE' && room.roomTypeId === selectedOccupants.value[0]?.roomTypeId))
 const actionError = ref('')
 const roomTypeForm = ref({ name: '', description: '', bedType: '', area: 0, maxGuests: 2, price: 0, coverImage: '' })
 const roomForm = ref({ roomTypeId: '', roomNo: '', floorNo: '', status: 'AVAILABLE', remark: '' })
@@ -199,23 +209,58 @@ async function openManualOrder() {
   try { await loadRoomTypes(); manualOrderForm.value.roomTypeId = manualOrderForm.value.roomTypeId || roomTypes.value[0]?.id || ''; openDialog(manualOrderDialog) } catch (e) { actionError.value = e.message }
 }
 async function openOrder(order) {
-  try { selectedOrder.value = (await request(`/admin/reservations/${order.orderNo}`)).data; selectedRoomIds.value = []; selectedStayRoomIds.value = []; changeForm.value = { newRoomId: '', reason: '', feeDifference: 0 }; collectForm.value = { amount: '', method: 'CASH', remark: '' }; chargeForm.value = { type: 'MINIBAR', amount: '', description: '' }; settlementForm.value = { type: 'REFUND', amount: '', reason: '', paymentNo: '' }; actionError.value = ''; openDialog(orderDialog) } catch (e) { actionError.value = e.message }
+  stayActionError.value = ''
+  try {
+    const detail = await request(`/admin/reservations/${order.orderNo}`)
+    if (activeStayStatuses.includes(detail.data.status)) {
+      await loadRooms()
+    }
+    selectedOrder.value = detail.data
+    selectedRoomIds.value = []; selectedStayRoomIds.value = []
+    changeForm.value = { newRoomId: '', reason: '', feeDifference: 0 }
+    collectForm.value = { amount: '', method: 'CASH', remark: '' }
+    chargeForm.value = { type: 'MINIBAR', amount: '', description: '' }
+    settlementForm.value = { type: 'REFUND', amount: '', reason: '', paymentNo: '' }
+    actionError.value = ''
+    openDialog(orderDialog)
+  } catch (e) { actionError.value = e.message }
 }
 async function assignRooms() {
   try { await request(`/admin/reservations/${selectedOrder.value.orderNo}/assign-room`, { method: 'POST', body: JSON.stringify({ roomIds: selectedRoomIds.value.map(Number) }) }); await refreshOrder() } catch (e) { actionError.value = e.message }
 }
-async function checkIn() { try { await request(`/admin/reservations/${selectedOrder.value.orderNo}/check-in`, { method: 'POST', body: JSON.stringify({ reservationRoomIds: selectedStayRoomIds.value.map(Number) }) }); await refreshOrder() } catch (e) { actionError.value = e.message } }
-async function checkOut() { try { await request(`/admin/reservations/${selectedOrder.value.orderNo}/check-out`, { method: 'POST', body: JSON.stringify({ reservationRoomIds: selectedStayRoomIds.value.map(Number) }) }); await refreshOrder() } catch (e) { actionError.value = e.message } }
-async function changeRoom() {
-  const current = selectedOrder.value.rooms?.find((room) => room.status === 'CHECKED_IN')
-  if (!current) { actionError.value = '当前没有可换的入住记录'; return }
+async function runStayAction(action, selectedRooms, body) {
+  if (stayActionBusy.value || !selectedRooms.length) return
+  stayActionError.value = ''
+  stayActionBusy.value = true
   try {
-    await request(`/admin/reservations/${selectedOrder.value.orderNo}/change-room`, { method: 'POST', body: JSON.stringify({ reservationRoomId: current.reservationRoomId, newRoomId: Number(changeForm.value.newRoomId), reason: changeForm.value.reason, feeDifference: Number(changeForm.value.feeDifference || 0) }) })
-    await refreshOrder()
-    selectedStayRoomIds.value = (selectedOrder.value.rooms || [])
-      .filter((room) => room.status === 'CHECKED_IN')
-      .map((room) => room.reservationRoomId)
-  } catch (e) { actionError.value = e.message }
+    const roomIds = selectedRooms.map((room) => room.reservationRoomId)
+    await request(`/admin/reservations/${selectedOrder.value.orderNo}/${action}`, {
+      method: 'POST',
+      body: JSON.stringify(body || { reservationRoomIds: roomIds }),
+    })
+    selectedStayRoomIds.value = selectedStayRoomIds.value.filter((id) => !roomIds.includes(id))
+    await Promise.all([refreshOrder(), loadRooms()])
+    if (action === 'change-room') changeForm.value = { newRoomId: '', reason: '', feeDifference: 0 }
+  } catch (e) {
+    stayActionError.value = e.message
+  } finally {
+    stayActionBusy.value = false
+  }
+}
+function checkOut() {
+  if (!selectedOccupants.value.length || !window.confirm(`确认为选中的 ${selectedOccupants.value.length} 间房办理退房？`)) return
+  return runStayAction('check-out', selectedOccupants.value)
+}
+function changeRoom() {
+  const { newRoomId, reason, feeDifference } = changeForm.value
+  if (selectedOccupants.value.length !== 1 || !reason.trim() ||
+      !replacementRooms.value.some((room) => room.id === Number(newRoomId))) return
+  return runStayAction('change-room', selectedOccupants.value, {
+    reservationRoomId: selectedOccupants.value[0].reservationRoomId,
+    newRoomId: Number(newRoomId),
+    reason: reason.trim(),
+    feeDifference: Number(feeDifference || 0),
+  })
 }
 async function collectPayment() {
   try { await request('/admin/payments/collect', { method: 'POST', body: JSON.stringify({ orderNo: selectedOrder.value.orderNo, amount: Number(collectForm.value.amount), method: collectForm.value.method, remark: collectForm.value.remark }) }); await refreshOrder() } catch (e) { actionError.value = e.message }
@@ -238,10 +283,13 @@ async function voidCharge(charge) {
 async function adjustSettlement() {
   try { await request('/admin/payments/adjust', { method: 'POST', body: JSON.stringify({ orderNo: selectedOrder.value.orderNo, type: settlementForm.value.type, amount: Number(settlementForm.value.amount), reason: settlementForm.value.reason, paymentNo: settlementForm.value.paymentNo || undefined }) }); settlementForm.value = { type: 'REFUND', amount: '', reason: '', paymentNo: '' }; await refreshOrder() } catch (e) { actionError.value = e.message }
 }
-async function refreshOrder() { selectedOrder.value = (await request(`/admin/reservations/${selectedOrder.value.orderNo}`)).data; await loadReservations() }
+async function refreshOrder() {
+  selectedOrder.value = (await request(`/admin/reservations/${selectedOrder.value.orderNo}`)).data
+  await loadReservations()
+}
 async function refreshPage() { await selectPage(active.value) }
 function formatDate(value) { return value ? new Date(value).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' }) : '—' }
-function statusLabel(status) { return { PENDING_PAYMENT: '待支付', CONFIRMED: '已确认', CHECKED_IN: '入住中', PARTIALLY_CHECKED_IN: '部分入住', PARTIALLY_CHECKED_OUT: '部分退房', COMPLETED: '已完成', CANCELLED: '已取消', NO_SHOW: '未入住', PUBLISHED: '已发布', HIDDEN: '已隐藏' }[status] || status }
+function statusLabel(status) { return { PENDING_PAYMENT: '待支付', CONFIRMED: '已确认', ASSIGNED: '待入住', CHECKED_IN: '入住中', CHECKED_OUT: '已退房', CHANGED: '已换房', PARTIALLY_CHECKED_IN: '部分入住', PARTIALLY_CHECKED_OUT: '部分退房', COMPLETED: '已完成', CANCELLED: '已取消', NO_SHOW: '未入住', PUBLISHED: '已发布', HIDDEN: '已隐藏' }[status] || status }
 function roomStatusLabel(status) { return { AVAILABLE: '可售', RESERVED: '预订', OCCUPIED: '入住', MAINTENANCE: '维修', DISABLED: '停用', DIRTY: '待清洁' }[status] || status }
 function money(value) { return `¥${Number(value || 0).toLocaleString()}` }
 onMounted(() => { if (token.value) selectPage('概览') })
@@ -285,5 +333,33 @@ onMounted(() => { if (token.value) selectPage('概览') })
   <dialog ref="manualOrderDialog" class="admin-dialog" aria-labelledby="manual-order-title"><form class="dialog-card" @submit.prevent="createManualOrder"><button class="dialog-close" type="button" aria-label="关闭" @click="closeDialog(manualOrderDialog)">×</button><p class="eyebrow">WALK-IN RESERVATION</p><h2 id="manual-order-title">人工创建订单</h2><div class="form-grid"><label>入住日期<input v-model="manualOrderForm.checkIn" type="date" required></label><label>退房日期<input v-model="manualOrderForm.checkOut" type="date" required></label><label>入住人数<input v-model.number="manualOrderForm.guests" type="number" min="1" required></label></div><div class="form-grid"><label>联系人<input v-model="manualOrderForm.contactName" required></label><label>联系电话<input v-model="manualOrderForm.contactPhone" required></label></div><div class="form-grid"><label>房型<select v-model="manualOrderForm.roomTypeId" required><option v-for="type in roomTypes" :key="type.id" :value="type.id">{{ type.name }} · {{ money(type.price) }}/晚</option></select></label><label>房间数量<input v-model.number="manualOrderForm.quantity" type="number" min="1" required></label></div><button class="primary" type="submit">创建人工订单 <span>→</span></button></form></dialog>
   <dialog ref="roomTypeDialog" class="admin-dialog" aria-labelledby="room-type-title"><form class="dialog-card" @submit.prevent="saveRoomType"><button class="dialog-close" type="button" aria-label="关闭" @click="closeDialog(roomTypeDialog)">×</button><p class="eyebrow">ROOM TYPE</p><h2 id="room-type-title">{{ editingRoomType ? '编辑房型' : '新增房型' }}</h2><label>名称<input v-model="roomTypeForm.name" required></label><label>描述<input v-model="roomTypeForm.description"></label><label>床型<input v-model="roomTypeForm.bedType" required></label><div class="form-grid"><label>面积<input v-model.number="roomTypeForm.area" type="number" min="0"></label><label>最多入住<input v-model.number="roomTypeForm.maxGuests" type="number" min="1" required></label><label>价格<input v-model.number="roomTypeForm.price" type="number" min="0" required></label></div><label>封面地址<input v-model="roomTypeForm.coverImage" placeholder="/assets/room-warm.svg"></label><button class="primary" type="submit">保存房型 <span>→</span></button></form></dialog>
   <dialog ref="roomDialog" class="admin-dialog" aria-labelledby="room-title"><form class="dialog-card" @submit.prevent="saveRoom"><button class="dialog-close" type="button" aria-label="关闭" @click="closeDialog(roomDialog)">×</button><p class="eyebrow">ROOM</p><h2 id="room-title">{{ editingRoom ? '编辑房间状态' : '新增实体房间' }}</h2><label>房型<select v-model="roomForm.roomTypeId" required><option v-for="type in roomTypes" :key="type.id" :value="type.id">{{ type.name }}</option></select></label><label>房号<input v-model="roomForm.roomNo" required :disabled="Boolean(editingRoom)"></label><label>楼层<input v-model="roomForm.floorNo"></label><label>状态<select v-model="roomForm.status"><option>AVAILABLE</option><option>DIRTY</option><option>MAINTENANCE</option><option>DISABLED</option></select></label><label>备注<input v-model="roomForm.remark"></label><button class="primary" type="submit">保存房间 <span>→</span></button></form></dialog>
-  <dialog ref="orderDialog" class="admin-dialog order-dialog" aria-labelledby="order-title"><div class="dialog-card" v-if="selectedOrder"><button class="dialog-close" type="button" aria-label="关闭" @click="closeDialog(orderDialog)">×</button><p class="eyebrow">RESERVATION DETAIL</p><h2 id="order-title">{{ selectedOrder.orderNo }}</h2><p class="dialog-sub">{{ selectedOrder.contactName }} · {{ selectedOrder.contactPhone }} · {{ selectedOrder.checkIn }} → {{ selectedOrder.checkOut }}</p><div class="detail-grid"><span>状态<strong>{{ statusLabel(selectedOrder.status) }}</strong></span><span>应收<strong>{{ money(selectedOrder.total) }}</strong></span><span>支付<strong>{{ selectedOrder.paymentStatus }}</strong></span><span>房间数<strong>{{ selectedOrder.roomCount }}</strong></span></div><button v-if="['PENDING_PAYMENT','CONFIRMED'].includes(selectedOrder.status)" class="danger" type="button" @click="cancelOrder">取消订单</button><button v-if="['CONFIRMED','PARTIALLY_CHECKED_IN'].includes(selectedOrder.status)" class="secondary" type="button" @click="markNoShow">标记未入住</button><button v-if="['PENDING_PAYMENT','CONFIRMED'].includes(selectedOrder.status)" class="secondary" type="button" @click="updatePreArrival">修改入住信息</button><h3>已分配房间</h3><ul class="assigned-list"><li v-for="room in selectedOrder.rooms" :key="room.reservationRoomId"><label v-if="['ASSIGNED','CHECKED_IN'].includes(room.status)"><input v-model="selectedStayRoomIds" type="checkbox" :value="room.reservationRoomId">{{ room.roomNo }} · {{ room.status }}</label><span v-else>{{ room.roomNo }} · {{ room.status }}</span></li><li v-if="!selectedOrder.rooms?.length">尚未分房</li></ul><h3>入住人</h3><ul class="assigned-list"><li v-for="guest in selectedOrder.guests" :key="guest.id">{{ guest.name }} · {{ guest.idNoMasked }}</li><li v-if="!selectedOrder.guests?.length">尚未登记入住人</li></ul><h3>附加费用</h3><ul class="assigned-list"><li v-for="charge in selectedOrder.charges" :key="charge.id">{{ charge.type }} · {{ money(charge.amount) }} · {{ charge.description || "—" }} · {{ charge.status === 'VOID' ? '已冲正' : '有效' }} <button v-if="charge.status !== 'VOID'" type="button" @click="voidCharge(charge)">冲正</button></li><li v-if="!selectedOrder.charges?.length">暂无附加费用</li></ul><div v-if="selectedOrder.status === 'CONFIRMED' && !selectedOrder.rooms?.length" class="action-block"><label>选择房间<small>按订单房间数选择</small><select v-model="selectedRoomIds" multiple><option v-for="room in rooms.filter((item) => ['AVAILABLE','RESERVED'].includes(item.status))" :key="room.id" :value="room.id">{{ room.roomNo }} · {{ room.roomTypeName }}</option></select></label><button class="primary" type="button" @click="assignRooms">确认分房</button></div><div v-if="['CONFIRMED','PARTIALLY_CHECKED_IN'].includes(selectedOrder.status)" class="action-block"><button class="primary" type="button" @click="checkIn">办理入住</button></div><div v-if="['CHECKED_IN','PARTIALLY_CHECKED_IN'].includes(selectedOrder.status)" class="action-block"><label>换房到<select v-model="changeForm.newRoomId"><option value="">选择新房间</option><option v-for="room in rooms.filter((item) => item.status === 'AVAILABLE')" :key="room.id" :value="room.id">{{ room.roomNo }} · {{ room.roomTypeName }}</option></select></label><label>换房原因<input v-model="changeForm.reason" placeholder="例如：客人申请换房"></label><label>费用差额<input v-model="changeForm.feeDifference" type="number" step="0.01" placeholder="可填正负差额"></label><button class="secondary" type="button" @click="changeRoom">提交换房</button><button class="primary" type="button" @click="checkOut">办理退房</button></div><div v-if="['PENDING_PAYMENT','CONFIRMED','CHECKED_IN','PARTIALLY_CHECKED_IN','PARTIALLY_CHECKED_OUT'].includes(selectedOrder.status)" class="action-block"><label>收款金额<input v-model="collectForm.amount" type="number" min="0.01" step="0.01"></label><label>方式<select v-model="collectForm.method"><option>CASH</option><option>CARD</option><option>OTHER</option></select></label><button class="secondary" type="button" @click="collectPayment">登记收款</button></div><div class="action-block"><label>附加费用类型<input v-model="chargeForm.type" placeholder="例如：MINIBAR"></label><label>费用金额<input v-model="chargeForm.amount" type="number" min="0.01" step="0.01"></label><label>费用说明<input v-model="chargeForm.description" placeholder="例如：房内饮料"></label><button class="secondary" type="button" @click="addCharge">登记附加费用</button></div><div v-if="selectedOrder.status !== 'CANCELLED' && selectedOrder.status !== 'NO_SHOW'" class="action-block"><h3>结算调整</h3><div class="form-grid"><label>类型<select v-model="settlementForm.type"><option value="REFUND">退款</option><option value="REVERSAL">收款冲正</option><option value="DISCOUNT">折扣</option></select></label><label>金额<input v-model="settlementForm.amount" type="number" min="0.01" step="0.01"></label><label>原因<input v-model="settlementForm.reason" required placeholder="必须填写原因"></label></div><button class="secondary" type="button" @click="adjustSettlement">登记调整</button></div><div v-if="selectedOrder.adjustments?.length" class="action-block"><h3>结算调整记录</h3><ul class="assigned-list"><li v-for="adjustment in selectedOrder.adjustments" :key="adjustment.id">{{ adjustment.type }} · {{ money(adjustment.amount) }} · {{ adjustment.reason }}</li></ul></div><div v-if="selectedOrder.events?.length" class="action-block"><h3>订单事件</h3><ul class="assigned-list"><li v-for="event in selectedOrder.events" :key="event.id">{{ event.eventType }} · {{ event.fromStatus || '—' }} → {{ event.toStatus || '—' }} · {{ event.reason || '—' }}</li></ul></div></div></dialog>
+  <dialog ref="orderDialog" class="admin-dialog order-dialog" aria-labelledby="order-title"><div class="dialog-card" v-if="selectedOrder"><button class="dialog-close" type="button" aria-label="关闭" @click="closeDialog(orderDialog)">×</button><p class="eyebrow">RESERVATION DETAIL</p><h2 id="order-title">{{ selectedOrder.orderNo }}</h2><p class="dialog-sub">{{ selectedOrder.contactName }} · {{ selectedOrder.contactPhone }} · {{ selectedOrder.checkIn }} → {{ selectedOrder.checkOut }}</p><div class="detail-grid"><span>状态<strong>{{ statusLabel(selectedOrder.status) }}</strong></span><span>应收<strong>{{ money(selectedOrder.total) }}</strong></span><span>支付<strong>{{ selectedOrder.paymentStatus }}</strong></span><span>房间数<strong>{{ selectedOrder.roomCount }}</strong></span></div><button v-if="['PENDING_PAYMENT','CONFIRMED'].includes(selectedOrder.status)" class="danger" type="button" @click="cancelOrder">取消订单</button><button v-if="selectedOrder.status === 'CONFIRMED'" class="secondary" type="button" @click="markNoShow">标记未入住</button><button v-if="['PENDING_PAYMENT','CONFIRMED'].includes(selectedOrder.status)" class="secondary" type="button" @click="updatePreArrival">修改入住信息</button>
+    <h3>已分配房间</h3>
+    <ul class="assigned-list"><li v-for="room in selectedOrder.rooms" :key="room.reservationRoomId"><label v-if="stayActive && ['ASSIGNED', 'CHECKED_IN'].includes(room.status)" class="stay-room-option">
+        <input v-model="selectedStayRoomIds" type="checkbox" :value="room.reservationRoomId" :disabled="stayActionBusy">
+        {{ room.roomNo }} · {{ statusLabel(room.status) }}
+      </label><span v-else>{{ room.roomNo }} · {{ statusLabel(room.status) }}</span></li><li v-if="!selectedOrder.rooms?.length">尚未分房</li></ul><h3>入住人</h3>
+    <ul class="assigned-list"><li v-for="guest in selectedOrder.guests" :key="guest.id">{{ guest.name }} · {{ guest.idNoMasked }}</li><li v-if="!selectedOrder.guests?.length">尚未登记入住人</li></ul><h3>附加费用</h3>
+    <ul class="assigned-list"><li v-for="charge in selectedOrder.charges" :key="charge.id">{{ charge.type }} · {{ money(charge.amount) }} · {{ charge.description || "—" }} · {{ charge.status === 'VOID' ? '已冲正' : '有效' }} <button v-if="charge.status !== 'VOID'" type="button" @click="voidCharge(charge)">冲正</button></li><li v-if="!selectedOrder.charges?.length">暂无附加费用</li></ul><div v-if="selectedOrder.status === 'CONFIRMED' && !selectedOrder.rooms?.length" class="action-block"><label>选择房间<small>按订单房间数选择</small><select v-model="selectedRoomIds" multiple><option v-for="room in rooms.filter((item) => ['AVAILABLE','RESERVED'].includes(item.status))" :key="room.id" :value="room.id">{{ room.roomNo }} · {{ room.roomTypeName }}</option></select></label><button class="primary" type="button" @click="assignRooms">确认分房</button></div>
+    <p v-if="stayActionError" class="error" role="alert">{{ stayActionError }}</p>
+    <div v-if="stayActive && arrivalRooms.length" class="action-block">
+      <button class="primary" type="button" :disabled="stayActionBusy || !selectedArrivals.length" @click="runStayAction('check-in', selectedArrivals)">办理入住</button>
+    </div>
+    <div v-if="stayActive && occupiedRooms.length" class="action-block">
+      <template v-if="selectedOccupants.length === 1">
+        <label>换房到
+          <select v-model="changeForm.newRoomId">
+            <option value="">选择新房间</option>
+            <option v-for="room in replacementRooms" :key="room.id" :value="room.id">{{ room.roomNo }} · {{ room.roomTypeName }}</option>
+          </select>
+        </label>
+        <label>换房原因<input v-model="changeForm.reason" placeholder="例如：客人申请换房"></label>
+        <label>费用差额<input v-model="changeForm.feeDifference" type="number" step="0.01"></label>
+        <button class="secondary" type="button" :disabled="stayActionBusy || !replacementRooms.some((room) => room.id === changeForm.newRoomId) || !changeForm.reason.trim()" @click="changeRoom">提交换房</button>
+      </template>
+      <button class="primary" type="button" :disabled="stayActionBusy || !selectedOccupants.length" @click="checkOut">办理退房</button>
+    </div>
+    <div v-if="['PENDING_PAYMENT','CONFIRMED','CHECKED_IN','PARTIALLY_CHECKED_IN','PARTIALLY_CHECKED_OUT'].includes(selectedOrder.status)" class="action-block"><label>收款金额<input v-model="collectForm.amount" type="number" min="0.01" step="0.01"></label><label>方式<select v-model="collectForm.method"><option>CASH</option><option>CARD</option><option>OTHER</option></select></label><button class="secondary" type="button" @click="collectPayment">登记收款</button></div><div class="action-block"><label>附加费用类型<input v-model="chargeForm.type" placeholder="例如：MINIBAR"></label><label>费用金额<input v-model="chargeForm.amount" type="number" min="0.01" step="0.01"></label><label>费用说明<input v-model="chargeForm.description" placeholder="例如：房内饮料"></label><button class="secondary" type="button" @click="addCharge">登记附加费用</button></div><div v-if="selectedOrder.status !== 'CANCELLED' && selectedOrder.status !== 'NO_SHOW'" class="action-block"><h3>结算调整</h3><div class="form-grid"><label>类型<select v-model="settlementForm.type"><option value="REFUND">退款</option><option value="REVERSAL">收款冲正</option><option value="DISCOUNT">折扣</option></select></label><label>金额<input v-model="settlementForm.amount" type="number" min="0.01" step="0.01"></label><label>原因<input v-model="settlementForm.reason" required placeholder="必须填写原因"></label></div><button class="secondary" type="button" @click="adjustSettlement">登记调整</button></div><div v-if="selectedOrder.adjustments?.length" class="action-block"><h3>结算调整记录</h3>
+    <ul class="assigned-list"><li v-for="adjustment in selectedOrder.adjustments" :key="adjustment.id">{{ adjustment.type }} · {{ money(adjustment.amount) }} · {{ adjustment.reason }}</li></ul></div><div v-if="selectedOrder.events?.length" class="action-block"><h3>订单事件</h3>
+    <ul class="assigned-list"><li v-for="event in selectedOrder.events" :key="event.id">{{ event.eventType }} · {{ event.fromStatus || '—' }} → {{ event.toStatus || '—' }} · {{ event.reason || '—' }}</li></ul></div></div></dialog>
 </template>
