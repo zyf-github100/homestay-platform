@@ -1,12 +1,14 @@
 package com.homestay.platform;
 
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.LocalDate;
-import java.time.ZoneOffset;
+import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -20,11 +22,18 @@ public class P0OperationsService {
   private final JdbcTemplate jdbc;
   private final StringRedisTemplate redis;
   private final AuditService audit;
+  private final Clock clock;
 
   public P0OperationsService(JdbcTemplate jdbc, StringRedisTemplate redis, AuditService audit) {
+    this(jdbc, redis, audit, Clock.systemUTC());
+  }
+
+  @Autowired
+  public P0OperationsService(JdbcTemplate jdbc, StringRedisTemplate redis, AuditService audit, Clock clock) {
     this.jdbc = jdbc;
     this.redis = redis;
     this.audit = audit;
+    this.clock = clock == null ? Clock.systemUTC() : clock;
   }
 
   @Transactional
@@ -82,7 +91,7 @@ public class P0OperationsService {
     String status = String.valueOf(reservation.get("status"));
     if (!List.of("CONFIRMED", "ASSIGNED").contains(status)) throw conflict("当前订单不能标记未入住");
     LocalDate checkIn = dateValue(reservation.get("check_in"));
-    if (checkIn != null && LocalDate.now(ZoneOffset.UTC).isBefore(checkIn)) throw conflict("入住日期尚未到达");
+    if (checkIn != null && LocalDate.now(clock).isBefore(checkIn)) throw conflict("入住日期尚未到达");
     String detail = reason == null || reason.isBlank() ? "超过入住时间未到店" : reason.trim();
     jdbc.update("UPDATE reservation SET status='NO_SHOW', no_show_at=NOW(), no_show_by=?, cancellation_reason=? WHERE id=?",
         operatorId, detail, reservation.get("id"));
@@ -111,7 +120,7 @@ public class P0OperationsService {
 
   @Transactional
   public Map<String, Object> blockInventory(Long roomId, LocalDate stayDate, Long operatorId, String reason) {
-    if (stayDate == null || stayDate.isBefore(LocalDate.now(ZoneOffset.UTC))) throw badRequest("封房日期不能早于今天");
+    if (stayDate == null || stayDate.isBefore(LocalDate.now(clock))) throw badRequest("封房日期不能早于今天");
     if (reason == null || reason.isBlank()) throw badRequest("封房原因不能为空");
     Integer roomCount = jdbc.queryForObject("SELECT COUNT(*) FROM room WHERE id=?", Integer.class, roomId);
     if (roomCount == null || roomCount == 0) throw notFound("房间不存在");
@@ -149,7 +158,7 @@ public class P0OperationsService {
     Map<String, Object> task = rows.getFirst();
     jdbc.update("UPDATE room_task SET status=?, assigned_to=COALESCE(?,assigned_to), reason=COALESCE(NULLIF(?,''),reason), completed_by=?, completed_at=? WHERE id=?",
         normalized, assignedTo, reason == null ? "" : reason.trim(), "DONE".equals(normalized) ? operatorId : null,
-        "DONE".equals(normalized) ? java.sql.Timestamp.valueOf(java.time.LocalDateTime.now()) : null, taskId);
+        "DONE".equals(normalized) ? java.sql.Timestamp.valueOf(LocalDateTime.now(clock)) : null, taskId);
     Long roomId = longValue(task.get("roomId"));
     if ("DONE".equals(normalized)) jdbc.update("UPDATE room SET status='AVAILABLE' WHERE id=? AND status IN ('DIRTY','MAINTENANCE')", roomId);
     else if ("MAINTENANCE".equals(String.valueOf(task.get("taskType"))) && !"CANCELLED".equals(normalized)) jdbc.update("UPDATE room SET status='MAINTENANCE' WHERE id=? AND status<>'OCCUPIED'", roomId);

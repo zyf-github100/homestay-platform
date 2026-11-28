@@ -1,12 +1,13 @@
 package com.homestay.platform;
 
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.LocalDate;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -20,7 +21,10 @@ import org.springframework.web.server.ResponseStatusException;
 @RequestMapping("/api/v1")
 public class PropertyController {
   private final JdbcTemplate jdbc;
-  public PropertyController(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+  private final Clock clock;
+  public PropertyController(JdbcTemplate jdbc) { this(jdbc, Clock.systemUTC()); }
+  @Autowired
+  public PropertyController(JdbcTemplate jdbc, Clock clock) { this.jdbc = jdbc; this.clock = clock == null ? Clock.systemUTC() : clock; }
 
   @GetMapping("/properties")
   public Map<String, Object> properties() {
@@ -41,7 +45,7 @@ public class PropertyController {
   public Map<String, Object> roomTypes(@RequestParam(required = false) LocalDate checkIn,
       @RequestParam(required = false) LocalDate checkOut,
       @RequestParam(required = false, defaultValue = "1") Integer guests) {
-    LocalDate start = checkIn == null ? LocalDate.now(ZoneOffset.UTC).plusDays(1) : checkIn;
+    LocalDate start = checkIn == null ? LocalDate.now(clock).plusDays(1) : checkIn;
     LocalDate end = checkOut == null ? start.plusDays(1) : checkOut;
     validateSearchDates(start, end, guests);
     List<Map<String, Object>> sourceRows = jdbc.queryForList("""
@@ -112,7 +116,7 @@ public class PropertyController {
   }
 
   private void validateSearchDates(LocalDate checkIn, LocalDate checkOut, Integer guests) {
-    LocalDate today = LocalDate.now(ZoneOffset.UTC);
+    LocalDate today = LocalDate.now(clock);
     if (guests == null || guests < 1) throw badRequest("入住人数必须大于 0");
     if (checkIn.isBefore(today)) throw badRequest("入住日期不能早于当前日期");
     if (!checkOut.isAfter(checkIn)) throw badRequest("离店日期必须晚于入住日期");

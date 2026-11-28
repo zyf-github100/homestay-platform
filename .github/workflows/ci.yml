@@ -72,10 +72,13 @@ jobs:
           set -euo pipefail
           # BuildKit refuses to read a build secret from /dev/null, so hand it a real empty file.
           : > ci-proxy-ca.crt
+          TEST_TODAY=$(date -u +%F)
           cat > ci.env <<EOF
           APP_ENV=ci
           APP_PORT=8088
           CODEX_PROXY_CERT=$PWD/ci-proxy-ca.crt
+          HOMESTAY_FIXED_DATE=$TEST_TODAY
+          TEST_TODAY=$TEST_TODAY
           DB_NAME=homestay
           DB_USERNAME=homestay
           DB_PASSWORD=$(openssl rand -hex 24)
@@ -92,6 +95,7 @@ jobs:
           {
             echo "E2E_ADMIN_USERNAME=$ADMIN_INITIAL_USERNAME"
             echo "E2E_ADMIN_PASSWORD=$ADMIN_INITIAL_PASSWORD"
+            echo "TEST_TODAY=$TEST_TODAY"
           } >> "$GITHUB_ENV"
       - name: Start Compose stack and wait for health
         run: docker compose --env-file ci.env -f deploy/docker-compose.yml up -d --build --wait --wait-timeout 180

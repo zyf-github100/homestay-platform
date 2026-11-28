@@ -45,6 +45,8 @@ services:
         - proxyca
     environment:
       APP_ENV: ${APP_ENV:?APP_ENV is required}
+      HOMESTAY_FIXED_DATE: ${HOMESTAY_FIXED_DATE-}
+      HOMESTAY_FIXED_INSTANT: ${HOMESTAY_FIXED_INSTANT-}
       DB_URL: jdbc:mysql://mysql:3306/${DB_NAME:-homestay}?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC
       DB_USERNAME: ${DB_USERNAME:?DB_USERNAME is required}
       DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
@@ -76,6 +78,7 @@ services:
         - "proxy:${PROXY_HOST_IP:-172.31.0.77}"
       args:
         VITE_API_BASE_URL: /api/v1
+        VITE_TEST_TODAY: ${TEST_TODAY-}
       secrets:
         - proxyca
     depends_on:
@@ -94,6 +97,7 @@ services:
         - "proxy:${PROXY_HOST_IP:-172.31.0.77}"
       args:
         VITE_API_BASE_URL: /api/v1
+        VITE_TEST_TODAY: ${TEST_TODAY-}
       secrets:
         - proxyca
     depends_on:

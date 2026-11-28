@@ -1,7 +1,7 @@
 package com.homestay.platform;
 
 import java.time.LocalDate;
-import java.time.ZoneOffset;
+import java.time.Clock;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -26,16 +26,22 @@ public class InventoryController {
   private final SessionService session;
   private final JdbcTemplate jdbc;
   private final P0OperationsService operations;
+  private final Clock clock;
 
   public InventoryController(SessionService session, JdbcTemplate jdbc) {
-    this(session, jdbc, null);
+    this(session, jdbc, null, Clock.systemUTC());
+  }
+
+  public InventoryController(SessionService session, JdbcTemplate jdbc, P0OperationsService operations) {
+    this(session, jdbc, operations, Clock.systemUTC());
   }
 
   @org.springframework.beans.factory.annotation.Autowired
-  public InventoryController(SessionService session, JdbcTemplate jdbc, P0OperationsService operations) {
+  public InventoryController(SessionService session, JdbcTemplate jdbc, P0OperationsService operations, Clock clock) {
     this.session = session;
     this.jdbc = jdbc;
     this.operations = operations;
+    this.clock = clock == null ? Clock.systemUTC() : clock;
   }
 
   public record OverrideRequest(@NotNull Long roomId, @NotNull LocalDate stayDate, @NotBlank String reason) {}
@@ -45,7 +51,7 @@ public class InventoryController {
       @RequestParam(required = false) String to,
       @RequestHeader(value = "Authorization", required = false) String authorization) {
     session.requirePermission(authorization, "inventory:view");
-    LocalDate start = parse(from, LocalDate.now(ZoneOffset.UTC));
+    LocalDate start = parse(from, LocalDate.now(clock));
     LocalDate end = parse(to, start.plusDays(13));
     if (end.isBefore(start)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "结束日期不能早于开始日期");
     if (end.isAfter(start.plusDays(61))) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "库存日历最多查询 62 天");
@@ -141,7 +147,7 @@ public class InventoryController {
       @RequestParam(required = false) String to,
       @RequestHeader(value = "Authorization", required = false) String authorization) {
     session.requirePermission(authorization, "inventory:view");
-    LocalDate start = parse(from, LocalDate.now(ZoneOffset.UTC));
+    LocalDate start = parse(from, LocalDate.now(clock));
     LocalDate end = parse(to, start.plusDays(13));
     return Map.of("code", "0", "message", "success", "data", operations == null ? List.of() : operations.overrides(start, end));
   }

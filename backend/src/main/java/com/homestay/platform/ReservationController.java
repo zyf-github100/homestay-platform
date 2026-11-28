@@ -6,8 +6,8 @@ import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.LocalDate;
-import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -24,10 +24,16 @@ public class ReservationController {
   private final JdbcTemplate jdbc; private final StringRedisTemplate redis; private final SessionService session; private final PaymentService payments;
   private final AuditService audit;
   private final NotificationService notifications;
-  public ReservationController(JdbcTemplate jdbc, StringRedisTemplate redis, SessionService session, PaymentService payments) { this(jdbc, redis, session, payments, null, null); }
-  public ReservationController(JdbcTemplate jdbc, StringRedisTemplate redis, SessionService session, PaymentService payments, AuditService audit) { this(jdbc, redis, session, payments, audit, null); }
+  private final Clock clock;
+  public ReservationController(JdbcTemplate jdbc, StringRedisTemplate redis, SessionService session, PaymentService payments) { this(jdbc, redis, session, payments, null, null, Clock.systemUTC()); }
+  public ReservationController(JdbcTemplate jdbc, StringRedisTemplate redis, SessionService session, PaymentService payments, AuditService audit) { this(jdbc, redis, session, payments, audit, null, Clock.systemUTC()); }
+  public ReservationController(JdbcTemplate jdbc, StringRedisTemplate redis, SessionService session, PaymentService payments, AuditService audit, NotificationService notifications) { this(jdbc, redis, session, payments, audit, notifications, Clock.systemUTC()); }
   @Autowired
-  public ReservationController(JdbcTemplate jdbc, StringRedisTemplate redis, SessionService session, PaymentService payments, AuditService audit, NotificationService notifications) { this.jdbc = jdbc; this.redis = redis; this.session = session; this.payments = payments; this.audit = audit; this.notifications = notifications; }
+  public ReservationController(JdbcTemplate jdbc, StringRedisTemplate redis, SessionService session, PaymentService payments,
+      AuditService audit, NotificationService notifications, Clock clock) {
+    this.jdbc = jdbc; this.redis = redis; this.session = session; this.payments = payments; this.audit = audit;
+    this.notifications = notifications; this.clock = clock == null ? Clock.systemUTC() : clock;
+  }
   public record Item(@NotNull Long roomTypeId, @NotNull @Positive Integer quantity) {}
   public record CreateRequest(@NotNull LocalDate checkIn, @NotNull LocalDate checkOut,
       @NotNull @Positive Integer guests, @NotBlank String contactName,
@@ -166,7 +172,7 @@ public class ReservationController {
   }
 
   private void validateDates(CreateRequest body) {
-    LocalDate today = LocalDate.now(ZoneOffset.UTC);
+    LocalDate today = LocalDate.now(clock);
     if (body.checkIn().isBefore(today)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "入住日期不能早于当前日期");
     if (!body.checkOut().isAfter(body.checkIn())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "离店日期必须晚于入住日期");
     if (body.checkOut().isAfter(body.checkIn().plusDays(366))) {

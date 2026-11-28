@@ -4,8 +4,8 @@ import { computed, nextTick, onMounted, ref } from 'vue'
 const api = import.meta.env.VITE_API_BASE_URL || '/api/v1'
 const menuOpen = ref(false)
 const activeFilter = ref('全部')
-const today = new Date().toISOString().slice(0, 10)
-const addDays = (date, days) => new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10)
+const today = import.meta.env.VITE_TEST_TODAY || new Date().toISOString().slice(0, 10)
+const addDays = (date, days) => { const value = new Date(`${date}T00:00:00Z`); value.setUTCDate(value.getUTCDate() + days); return value.toISOString().slice(0, 10) }
 const checkIn = ref(addDays(today, 1))
 const checkOut = ref(addDays(today, 3))
 const guests = ref(2)

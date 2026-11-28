@@ -2,8 +2,8 @@ package com.homestay.platform;
 
 import java.math.BigDecimal;
 import java.sql.Timestamp;
+import java.time.Clock;
 import java.time.LocalDate;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -26,30 +26,37 @@ public class StayService {
   private final StringRedisTemplate redis;
   private final P0OperationsService p0;
   private final NotificationService notifications;
+  private final Clock clock;
 
   public StayService(JdbcTemplate jdbc) {
-    this(jdbc, null, null, null, null);
+    this(jdbc, null, null, null, null, Clock.systemUTC());
   }
 
   public StayService(JdbcTemplate jdbc, AuditService audit) {
-    this(jdbc, audit, null, null, null);
+    this(jdbc, audit, null, null, null, Clock.systemUTC());
   }
 
   public StayService(JdbcTemplate jdbc, AuditService audit, StringRedisTemplate redis) {
-    this(jdbc, audit, redis, null, null);
+    this(jdbc, audit, redis, null, null, Clock.systemUTC());
   }
 
   public StayService(JdbcTemplate jdbc, AuditService audit, StringRedisTemplate redis, P0OperationsService p0) {
-    this(jdbc, audit, redis, p0, null);
+    this(jdbc, audit, redis, p0, null, Clock.systemUTC());
+  }
+
+  public StayService(JdbcTemplate jdbc, AuditService audit, StringRedisTemplate redis, P0OperationsService p0, NotificationService notifications) {
+    this(jdbc, audit, redis, p0, notifications, Clock.systemUTC());
   }
 
   @Autowired
-  public StayService(JdbcTemplate jdbc, AuditService audit, StringRedisTemplate redis, P0OperationsService p0, NotificationService notifications) {
+  public StayService(JdbcTemplate jdbc, AuditService audit, StringRedisTemplate redis, P0OperationsService p0,
+      NotificationService notifications, Clock clock) {
     this.jdbc = jdbc;
     this.audit = audit;
     this.redis = redis;
     this.p0 = p0;
     this.notifications = notifications;
+    this.clock = clock == null ? Clock.systemUTC() : clock;
   }
 
   @Transactional
@@ -102,7 +109,7 @@ public class StayService {
     Map<String, Object> reservation = reservationForUpdate(orderNo);
     requireStatus(reservation, "CONFIRMED", "PARTIALLY_CHECKED_IN");
     if (!"PAID".equals(String.valueOf(reservation.get("payment_status")))) throw conflict("订单尚未完成收款");
-    LocalDate today = LocalDate.now(ZoneOffset.UTC);
+    LocalDate today = LocalDate.now(clock);
     LocalDate checkIn = dateValue(reservation.get("check_in"));
     LocalDate checkOut = dateValue(reservation.get("check_out"));
     if (today.isBefore(checkIn) || !today.isBefore(checkOut)) throw conflict("当前日期不在入住日期范围内");

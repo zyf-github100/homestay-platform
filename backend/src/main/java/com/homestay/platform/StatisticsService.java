@@ -2,13 +2,14 @@ package com.homestay.platform;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Clock;
 import java.time.LocalDate;
-import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -17,14 +18,21 @@ import org.springframework.web.server.ResponseStatusException;
 @Service
 public class StatisticsService {
   private final JdbcTemplate jdbc;
+  private final Clock clock;
 
   public StatisticsService(JdbcTemplate jdbc) {
+    this(jdbc, Clock.systemUTC());
+  }
+
+  @Autowired
+  public StatisticsService(JdbcTemplate jdbc, Clock clock) {
     this.jdbc = jdbc;
+    this.clock = clock == null ? Clock.systemUTC() : clock;
   }
 
   public Map<String, Object> overview(String from, String to) {
     DateRange range = range(from, to);
-    LocalDate today = LocalDate.now(ZoneOffset.UTC);
+    LocalDate today = LocalDate.now(clock);
     Integer todayCheckIns = jdbc.queryForObject("SELECT COUNT(*) FROM reservation WHERE check_in=? AND status NOT IN ('CANCELLED','PENDING_PAYMENT')", Integer.class, today);
     Integer todayCheckInRooms = jdbc.queryForObject("SELECT COALESCE(SUM(room_count),0) FROM reservation WHERE check_in=? AND status NOT IN ('CANCELLED','PENDING_PAYMENT')", Integer.class, today);
     Integer todayCheckOuts = jdbc.queryForObject("SELECT COUNT(*) FROM reservation WHERE check_out=? AND status NOT IN ('CANCELLED','PENDING_PAYMENT')", Integer.class, today);
@@ -120,8 +128,8 @@ public class StatisticsService {
 
   private DateRange range(String from, String to) {
     try {
-      LocalDate start = from == null || from.isBlank() ? LocalDate.now(ZoneOffset.UTC).minusDays(6) : LocalDate.parse(from);
-      LocalDate end = to == null || to.isBlank() ? LocalDate.now(ZoneOffset.UTC) : LocalDate.parse(to);
+      LocalDate start = from == null || from.isBlank() ? LocalDate.now(clock).minusDays(6) : LocalDate.parse(from);
+      LocalDate end = to == null || to.isBlank() ? LocalDate.now(clock) : LocalDate.parse(to);
       if (end.isBefore(start) || start.plusDays(366).isBefore(end)) throw new IllegalArgumentException();
       return new DateRange(start, end);
     } catch (DateTimeParseException | IllegalArgumentException error) {

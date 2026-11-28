@@ -1,3 +1,5 @@
+import { isoDate } from './test-time.mjs'
+
 const playwrightModule = process.env.PLAYWRIGHT_MODULE || '/opt/codex/runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.js'
 const playwright = await import(playwrightModule)
 const { chromium } = playwright.default || playwright
@@ -6,16 +8,15 @@ const userUrl = process.env.USER_WEB_URL || 'http://localhost:5173'
 const adminUrl = process.env.ADMIN_WEB_URL || 'http://localhost:5174'
 const username = process.env.E2E_USERNAME || `e2euser${Date.now()}`
 const password = process.env.E2E_PASSWORD || 'Pass1234'
-const isoDate = (offsetDays) => {
-  const date = new Date()
-  date.setUTCDate(date.getUTCDate() + offsetDays)
-  return date.toISOString().slice(0, 10)
-}
 
 async function apiRequest(path, options = {}) {
   const response = await fetch(`${api}${path}`, { ...options, headers: { 'Content-Type': 'application/json', ...(options.headers || {}) } })
   if (!response.ok) throw new Error(`${path} returned ${response.status}: ${await response.text()}`)
   return response.json()
+}
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message)
 }
 
 if (!process.env.E2E_USERNAME) {
@@ -24,19 +25,26 @@ if (!process.env.E2E_USERNAME) {
 
 const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', args: ['--no-sandbox'] })
 try {
+  const checkIn = isoDate(0)
+  const checkOut = isoDate(1)
+  const seededRoomTypes = await apiRequest(`/room-types?checkIn=${checkIn}&checkOut=${checkOut}&guests=2`)
+  const selectedRoomType = seededRoomTypes.data?.[0]
+  assert(selectedRoomType?.availableCount >= 2, 'the first seeded room type needs two available rooms for change-room E2E')
+
   const user = await browser.newPage()
   await user.goto(userUrl, { waitUntil: 'networkidle' })
+  await user.locator('#check-in').fill(checkIn)
+  await user.locator('#check-out').fill(checkOut)
   await user.getByRole('button', { name: '登录 / 注册' }).click()
   await user.locator('#auth-username').fill(username)
   await user.locator('#auth-password').fill(password)
   await user.locator('dialog[aria-labelledby="auth-title"] .modal-submit').click()
   await user.locator('dialog[aria-labelledby="auth-title"]').waitFor({ state: 'hidden' })
 
-  await user.locator('#check-in').fill(isoDate(30))
-  await user.locator('#check-out').fill(isoDate(32))
   await user.getByRole('button', { name: '查询房源' }).click()
-  await user.getByRole('button', { name: /立即预订/ }).first().waitFor()
-  await user.getByRole('button', { name: /立即预订/ }).first().click()
+  const roomCard = user.locator('.room-card').filter({ hasText: selectedRoomType.name }).first()
+  await roomCard.getByRole('button', { name: /立即预订/ }).waitFor()
+  await roomCard.getByRole('button', { name: /立即预订/ }).click()
   await user.locator('#contact-name').fill('端到端用户')
   await user.locator('#contact-phone').fill('13500000000')
   await user.getByRole('button', { name: '进入支付' }).click()
@@ -46,9 +54,10 @@ try {
 
   await user.getByRole('button', { name: '我的订单', exact: true }).click()
   await user.getByRole('heading', { name: '我的订单' }).waitFor()
-  await user.getByRole('button', { name: '查看详情' }).first().click()
-  await user.getByRole('heading', { name: '订单详情' }).waitFor()
-  await user.getByRole('button', { name: '返回订单' }).click()
+  const orderCard = user.locator('.order-card').first()
+  await orderCard.waitFor()
+  const orderNo = (await orderCard.locator('.eyebrow').textContent()).replace('ORDER', '').trim()
+  assert(orderNo, 'the created order number should be visible in the user order list')
 
   await user.getByRole('button', { name: '房客资料' }).click()
   await user.locator('.account-hero h1').filter({ hasText: '房客资料' }).waitFor()
@@ -63,24 +72,74 @@ try {
   await user.getByRole('button', { name: '保存资料' }).click()
   await user.getByText('13900000000', { exact: true }).waitFor()
 
-  await user.getByRole('button', { name: '我的评价' }).click()
-  await user.getByRole('heading', { name: '完成你的评价' }).waitFor()
-
-  await user.getByRole('button', { name: '我的订单', exact: true }).click()
-  await user.once('dialog', dialog => dialog.accept())
-  await user.getByRole('button', { name: '取消订单' }).first().click()
-  await user.getByText('订单已取消', { exact: true }).waitFor()
-
-  const result = { user: true, admin: false, flow: ['login', 'book', 'pay', 'order-detail', 'guest-crud', 'review-page', 'cancel'] }
+  const result = { user: true, admin: false, flow: ['login', 'book', 'pay', 'guest-crud'] }
   if (process.env.E2E_ADMIN_USERNAME && process.env.E2E_ADMIN_PASSWORD) {
     const admin = await browser.newPage()
     await admin.goto(adminUrl, { waitUntil: 'networkidle' })
     await admin.locator('input[autocomplete="username"]').fill(process.env.E2E_ADMIN_USERNAME)
     await admin.locator('input[autocomplete="current-password"]').fill(process.env.E2E_ADMIN_PASSWORD)
     await admin.getByRole('button', { name: /进入管理台/ }).click()
-    await admin.getByRole('button', { name: '房型管理' }).click()
-    await admin.locator('section').getByRole('heading', { name: '房型管理' }).waitFor()
+    await admin.getByRole('button', { name: '实体房间' }).click()
+    await admin.locator('section').getByRole('heading', { name: '实体房间' }).waitFor()
+    await admin.getByRole('button', { name: '订单管理' }).click()
+    const orderRow = admin.locator('button.data-row.clickable').filter({ hasText: orderNo }).first()
+    await orderRow.waitFor()
+    await orderRow.click()
+    const orderDialog = admin.locator('dialog[aria-labelledby="order-title"]')
+    await orderDialog.getByRole('heading', { name: orderNo }).waitFor()
+
+    const assignSelect = orderDialog.locator('select[multiple]')
+    const matchingRooms = await assignSelect.locator('option').evaluateAll((options, roomTypeName) => options
+      .filter((option) => option.textContent.includes(roomTypeName))
+      .map((option) => ({ value: option.value, label: option.textContent.trim() })), selectedRoomType.name)
+    assert(matchingRooms.length >= 2, 'the admin console should expose two rooms of the booked type')
+    await assignSelect.selectOption(matchingRooms[0].value)
+    await orderDialog.getByRole('button', { name: '确认分房' }).click()
+
+    const stayCheckbox = orderDialog.locator('input[type="checkbox"]').first()
+    await stayCheckbox.check()
+    await orderDialog.getByRole('button', { name: '办理入住' }).click()
+    await orderDialog.locator('.detail-grid strong').first().filter({ hasText: '入住中' }).waitFor()
+
+    const changeSelect = orderDialog.locator('.action-block select').first()
+    const replacementRooms = await changeSelect.locator('option').evaluateAll((options, roomTypeName) => options
+      .filter((option) => option.value && option.textContent.includes(roomTypeName))
+      .map((option) => option.value), selectedRoomType.name)
+    assert(replacementRooms.length >= 1, 'the admin console should expose an available replacement room')
+    await changeSelect.selectOption(replacementRooms[0])
+    await orderDialog.locator('input[placeholder="例如：客人申请换房"]').fill('端到端测试换房')
+    await orderDialog.getByRole('button', { name: '提交换房' }).click()
+
+    const chargeAmount = orderDialog.locator('label').filter({ hasText: '费用金额' }).locator('input')
+    await orderDialog.locator('input[placeholder="例如：MINIBAR"]').fill('TEST')
+    await chargeAmount.fill('2')
+    await orderDialog.locator('input[placeholder="例如：房内饮料"]').fill('端到端测试费用')
+    await orderDialog.getByRole('button', { name: '登记附加费用' }).click()
+
+    const collectAmount = orderDialog.locator('label').filter({ hasText: '收款金额' }).locator('input')
+    await collectAmount.fill('2')
+    await orderDialog.getByRole('button', { name: '登记收款' }).click()
+    await orderDialog.getByRole('button', { name: '办理退房' }).click()
+    await orderDialog.locator('.detail-grid strong').first().filter({ hasText: '已完成' }).waitFor()
+
+    await admin.getByRole('button', { name: '房务任务' }).click()
+    await admin.getByText('退房后待清洁', { exact: true }).waitFor()
+
     result.admin = true
+    result.flow.push('assign-room', 'check-in', 'change-room', 'collect', 'check-out')
+
+    await user.getByRole('button', { name: '我的订单', exact: true }).click()
+    const completedCard = user.locator('.order-card').filter({ hasText: orderNo }).first()
+    await completedCard.getByRole('button', { name: '去评价' }).click()
+    await user.getByRole('heading', { name: '完成你的评价' }).waitFor()
+    await user.locator('#review-order').selectOption(orderNo)
+    await user.locator('#review-content').fill('端到端测试入住体验很好')
+    await user.getByRole('button', { name: '提交评价' }).click()
+    await user.getByText('感谢你的评价', { exact: true }).waitFor()
+    result.flow.push('review')
+
+    await admin.getByRole('button', { name: '评价审核' }).click()
+    await admin.locator('tbody tr').filter({ hasText: '端到端测试入住体验很好' }).waitFor()
   }
   console.log(JSON.stringify({ ok: true, ...result }))
 } finally {

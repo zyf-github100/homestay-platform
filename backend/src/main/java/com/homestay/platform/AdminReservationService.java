@@ -1,13 +1,14 @@
 package com.homestay.platform;
 
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.LocalDate;
-import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -21,11 +22,18 @@ public class AdminReservationService {
   private final JdbcTemplate jdbc;
   private final StringRedisTemplate redis;
   private final AuditService audit;
+  private final Clock clock;
 
   public AdminReservationService(JdbcTemplate jdbc, StringRedisTemplate redis, AuditService audit) {
+    this(jdbc, redis, audit, Clock.systemUTC());
+  }
+
+  @Autowired
+  public AdminReservationService(JdbcTemplate jdbc, StringRedisTemplate redis, AuditService audit, Clock clock) {
     this.jdbc = jdbc;
     this.redis = redis;
     this.audit = audit;
+    this.clock = clock == null ? Clock.systemUTC() : clock;
   }
 
   public record Item(Long roomTypeId, Integer quantity) {}
@@ -103,7 +111,7 @@ public class AdminReservationService {
     if (checkIn == null || checkOut == null || !checkOut.isAfter(checkIn)) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "离店日期必须晚于入住日期");
     }
-    LocalDate today = LocalDate.now(ZoneOffset.UTC);
+    LocalDate today = LocalDate.now(clock);
     if (checkIn.isBefore(today)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "入住日期不能早于当前日期");
     if (checkOut.isAfter(checkIn.plusDays(366))) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "预订日期范围不能超过 366 天");

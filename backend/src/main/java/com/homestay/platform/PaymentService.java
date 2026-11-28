@@ -3,9 +3,9 @@ package com.homestay.platform;
 import java.math.BigDecimal;
 import java.sql.Timestamp;
 import java.time.Duration;
+import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
-import java.time.ZoneOffset;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,21 +25,28 @@ public class PaymentService {
   private final StringRedisTemplate redis;
   private final AuditService audit;
   private final NotificationService notifications;
+  private final Clock clock;
 
   public PaymentService(JdbcTemplate jdbc, StringRedisTemplate redis) {
-    this(jdbc, redis, null, null);
+    this(jdbc, redis, null, null, Clock.systemUTC());
   }
 
   public PaymentService(JdbcTemplate jdbc, StringRedisTemplate redis, AuditService audit) {
-    this(jdbc, redis, audit, null);
+    this(jdbc, redis, audit, null, Clock.systemUTC());
+  }
+
+  public PaymentService(JdbcTemplate jdbc, StringRedisTemplate redis, AuditService audit, NotificationService notifications) {
+    this(jdbc, redis, audit, notifications, Clock.systemUTC());
   }
 
   @Autowired
-  public PaymentService(JdbcTemplate jdbc, StringRedisTemplate redis, AuditService audit, NotificationService notifications) {
+  public PaymentService(JdbcTemplate jdbc, StringRedisTemplate redis, AuditService audit,
+      NotificationService notifications, Clock clock) {
     this.jdbc = jdbc;
     this.redis = redis;
     this.audit = audit;
     this.notifications = notifications;
+    this.clock = clock == null ? Clock.systemUTC() : clock;
   }
 
   @Transactional
@@ -261,7 +268,7 @@ public class PaymentService {
     BigDecimal fee = BigDecimal.ZERO;
     LocalDate checkIn = dateValue(reservation.get("check_in"));
     if ("CONFIRMED".equals(String.valueOf(reservation.get("status"))) && checkIn != null) {
-      LocalDate today = LocalDate.now(ZoneOffset.UTC);
+      LocalDate today = LocalDate.now(clock);
       if (!today.isBefore(checkIn)) throw conflict("入住日当天或入住后不能由用户取消订单");
       if (!today.isBefore(checkIn.minusDays(1))) {
         BigDecimal firstNight = jdbc.queryForObject(

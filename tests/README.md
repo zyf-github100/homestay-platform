@@ -15,6 +15,16 @@ Set `API_BASE_URL=http://localhost:8088/api/v1` for the smoke scripts. The
 production-like frontend URLs are `USER_WEB_URL=http://localhost:8088/` and
 `ADMIN_WEB_URL=http://localhost:8088/admin/`.
 
+The scripts use the UTC date by default. To make the stay workflow deterministic,
+set the same ISO date in both the backend and Node process, for example:
+
+```bash
+HOMESTAY_FIXED_DATE=2030-01-15 TEST_TODAY=2030-01-15
+```
+
+The Compose backend reads `HOMESTAY_FIXED_DATE`; `tests/test-time.mjs` reads
+`TEST_TODAY`. The production environment rejects a fixed clock.
+
 The backend unit suite is run with the Docker Maven environment because the host image does not ship Maven:
 
 ```bash
@@ -53,6 +63,10 @@ ADMIN_WEB_URL=http://localhost:8088/admin/ \
 E2E_ADMIN_USERNAME=admin E2E_ADMIN_PASSWORD='<development password>' \
 node tests/e2e.mjs
 ```
+
+With admin credentials, the browser flow covers booking, payment, room assignment,
+check-in, room change, extra-charge collection, check-out, housekeeping-task
+creation, and user review submission plus admin review visibility.
 
 `PLAYWRIGHT_MODULE` and `CHROMIUM_PATH` can override the managed runtime defaults.
 

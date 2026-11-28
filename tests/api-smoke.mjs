@@ -1,10 +1,7 @@
+import { isoDate } from './test-time.mjs'
+
 const base = process.env.API_BASE_URL || 'http://localhost:8080/api/v1'
 const prefix = process.env.TEST_PREFIX || `smoke${Date.now()}`
-const isoDate = (offsetDays) => {
-  const date = new Date()
-  date.setUTCDate(date.getUTCDate() + offsetDays)
-  return date.toISOString().slice(0, 10)
-}
 
 async function request(path, options = {}) {
   const response = await fetch(`${base}${path}`, options)
