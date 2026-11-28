@@ -151,7 +151,10 @@ try {
     await orderDialog.getByRole('button', { name: '关闭' }).click()
 
     await admin.getByRole('button', { name: '房务任务' }).click()
-    await admin.getByText('退房后待清洁', { exact: true }).waitFor()
+    for (const roomNo of [firstRoomNo, replacementRoomNo]) {
+      const taskRow = admin.locator('.data-row').filter({ has: admin.getByText(roomNo, { exact: true }) })
+      await taskRow.getByText('退房后待清洁', { exact: true }).waitFor()
+    }
 
     result.admin = true
     result.flow.push('assign-room', 'check-in', 'change-room', 'collect', 'check-out')
