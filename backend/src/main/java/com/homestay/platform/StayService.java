@@ -107,7 +107,7 @@ public class StayService {
   @Transactional
   public Map<String, Object> checkIn(String orderNo, Long operatorId, List<Long> reservationRoomIds) {
     Map<String, Object> reservation = reservationForUpdate(orderNo);
-    requireStatus(reservation, "CONFIRMED", "PARTIALLY_CHECKED_IN");
+    requireStatus(reservation, "CONFIRMED", "PARTIALLY_CHECKED_IN", "PARTIALLY_CHECKED_OUT");
     if (!"PAID".equals(String.valueOf(reservation.get("payment_status")))) throw conflict("订单尚未完成收款");
     LocalDate today = LocalDate.now(clock);
     LocalDate checkIn = dateValue(reservation.get("check_in"));
@@ -125,12 +125,16 @@ public class StayService {
       jdbc.update("UPDATE room SET status='OCCUPIED' WHERE id=?", room.get("room_id"));
     }
     int checkedIn = jdbc.queryForObject("SELECT COUNT(*) FROM reservation_room WHERE reservation_id=? AND status='CHECKED_IN'", Integer.class, reservation.get("id"));
-    String nextStatus = checkedIn >= number(reservation.get("room_count")) ? "CHECKED_IN" : "PARTIALLY_CHECKED_IN";
+    String previousStatus = String.valueOf(reservation.get("status"));
+    String nextStatus = previousStatus;
+    if (!"PARTIALLY_CHECKED_OUT".equals(previousStatus)) {
+      nextStatus = checkedIn >= number(reservation.get("room_count")) ? "CHECKED_IN" : "PARTIALLY_CHECKED_IN";
+    }
     jdbc.update("UPDATE reservation SET status=? WHERE id=?", nextStatus, reservation.get("id"));
-    event(reservation, "CHECK_IN", String.valueOf(reservation.get("status")), nextStatus, "办理入住", operatorId);
+    event(reservation, "CHECK_IN", previousStatus, nextStatus, "办理入住", operatorId);
     recordAudit(operatorId, "CHECK_IN", "RESERVATION", orderNo, "SUCCESS", "办理入住");
     if (notifications != null) notifications.create(longValue(reservation.get("user_id")), "CHECK_IN", "入住已办理",
-        "订单 " + orderNo + " 已完成入住登记。", orderNo);
+        "订单 " + orderNo + " 已为 " + selected.size() + " 间房办理入住。", orderNo);
     return Map.of("code", "0", "message", "入住办理成功", "data", Map.of("orderNo", orderNo, "status", nextStatus, "checkedInRoomCount", checkedIn));
   }
 
@@ -138,7 +142,7 @@ public class StayService {
   public Map<String, Object> changeRoom(String orderNo, Long operatorId, Long reservationRoomId,
       Long newRoomId, String reason, BigDecimal feeDifference) {
     Map<String, Object> reservation = reservationForUpdate(orderNo);
-    requireStatus(reservation, "CHECKED_IN", "PARTIALLY_CHECKED_IN");
+    requireStatus(reservation, "CHECKED_IN", "PARTIALLY_CHECKED_IN", "PARTIALLY_CHECKED_OUT");
     if (reason == null || reason.isBlank()) throw badRequest("换房原因不能为空");
     Map<String, Object> current = jdbc.queryForMap(
         "SELECT rr.id, rr.reservation_item_id, rr.room_id, rr.status, r.room_type_id FROM reservation_room rr JOIN room r ON r.id=rr.room_id WHERE rr.id=? AND rr.reservation_id=? FOR UPDATE",
@@ -239,8 +243,12 @@ public class StayService {
     jdbc.update("UPDATE reservation SET status=? WHERE id=?", nextStatus, reservation.get("id"));
     event(reservation, "CHECK_OUT", String.valueOf(reservation.get("status")), nextStatus, "办理退房", operatorId);
     recordAudit(operatorId, "CHECK_OUT", "RESERVATION", orderNo, "SUCCESS", "办理退房");
-    if (notifications != null) notifications.create(longValue(reservation.get("user_id")), "CHECK_OUT", "退房已完成",
-        "订单 " + orderNo + " 已完成退房结算，感谢入住。", orderNo);
+    if (notifications != null) {
+      boolean completed = "COMPLETED".equals(nextStatus);
+      notifications.create(longValue(reservation.get("user_id")), "CHECK_OUT", completed ? "退房已完成" : "部分房间已退房",
+          completed ? "订单 " + orderNo + " 已完成退房结算，感谢入住。"
+              : "订单 " + orderNo + " 已为 " + selected.size() + " 间房办理退房。", orderNo);
+    }
     return Map.of("code", "0", "message", "退房结算成功", "data", Map.of("orderNo", orderNo, "status", nextStatus, "checkedOutRoomCount", checkedOut, "settledAmount", totalDue(reservation)));
   }
 
