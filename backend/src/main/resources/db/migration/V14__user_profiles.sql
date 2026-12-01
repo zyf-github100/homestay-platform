@@ -1,0 +1,7 @@
+ALTER TABLE sys_user
+  ADD COLUMN nickname VARCHAR(40),
+  ADD COLUMN birthday DATE,
+  ADD COLUMN gender VARCHAR(16),
+  ADD COLUMN email VARCHAR(254),
+  ADD COLUMN home_city VARCHAR(80),
+  ADD COLUMN avatar MEDIUMBLOB;

@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, ref } from 'vue'
-import { ArrowDown, ArrowRight, ArrowUpRight, BedDouble, CalendarDays, DoorOpen, MapPin, Menu, Search, Trees, UserRound, UsersRound, X } from '@lucide/vue'
+import { ArrowDown, ArrowRight, ArrowUpRight, BedDouble, Bell, CalendarDays, Camera, ChevronRight, Clock3, DoorOpen, MapPin, Menu, Pencil, ReceiptText, Search, Star, Trash2, Trees, UserRound, UsersRound, X } from '@lucide/vue'
+import { prepareProfileAvatar } from './profileAvatar'
 
 const api = import.meta.env.VITE_API_BASE_URL || '/api/v1'
 const menuOpen = ref(false)
@@ -58,9 +59,44 @@ const reviewForm = ref({ orderNo: '', score: 5, content: '' })
 const reviewedOrders = ref(new Set())
 const authForm = ref({ username: '', password: '', displayName: '', phone: '' })
 const bookingForm = ref({ contactName: '', contactPhone: '' })
+const profile = ref(null)
+const profileLoading = ref(false)
 const profileBusy = ref(false)
+const profileEditing = ref(false)
 const profileError = ref('')
-const profileForm = ref({ displayName: '', phone: '' })
+const profileForm = ref({})
+const profileNameInput = ref(null)
+const profileEditButton = ref(null)
+const profileAvatarInput = ref(null)
+const profileAvatarChange = ref(null)
+const profileAvatarBusy = ref(false)
+const profileAvatarError = ref('')
+const profileGenders = {
+  FEMALE: '女',
+  MALE: '男',
+  OTHER: '其他',
+  UNDISCLOSED: '不愿透露'
+}
+const accountLinks = [
+  { page: 'orders', label: '我的订单', icon: ReceiptText },
+  { page: 'guests', label: '常用入住人', icon: UsersRound },
+  { page: 'notifications', label: '消息中心', icon: Bell },
+  { page: 'reviews', label: '我的评价', icon: Star }
+]
+const profileName = computed(() => profile.value?.nickname || currentUser.value?.displayName || currentUser.value?.username || '')
+const profileInitial = computed(() => Array.from(profileName.value.trim())[0]?.toUpperCase() || '')
+const profileAvatar = computed(() => profileAvatarChange.value ?? profile.value?.avatar)
+const maskedProfilePhone = computed(() => {
+  const phone = profile.value?.phone?.trim()
+  if (!phone) return '未填写'
+  return phone.length > 4 ? `•••• ${phone.slice(-4)}` : '••••'
+})
+const profileFields = ['displayName', 'phone', 'nickname', 'birthday', 'gender', 'email', 'homeCity']
+const profileHasChanges = computed(() => profileAvatarChange.value !== null ||
+  profileFields.some((key) => profileForm.value[key]?.trim() !== (profile.value?.[key] || '')))
+const registrationDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'long' })
+const birthdayDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'long', timeZone: 'UTC' })
+const maxBirthday = new Date().toLocaleDateString('sv-SE')
 
 const filters = [
   { label: '全部房型' },
@@ -142,6 +178,11 @@ function useRoomFallback(event, room) {
 function clearSession(message = '登录状态已过期，请重新登录') {
   authToken.value = ''
   currentUser.value = null
+  profile.value = null
+  resetProfileDraft()
+  profileLoading.value = false
+  profileBusy.value = false
+  profileError.value = ''
   orders.value = []
   notifications.value = []
   notificationUnread.value = 0
@@ -163,7 +204,7 @@ async function request(path, options = {}) {
   if (!response.ok) {
     const message = payload.message || payload.detail || payload.error || (response.status === 401 ? '请先登录' : response.status === 403 ? '当前账号没有权限' : `请求失败（${response.status}）`)
     const error = new ApiError(message, response.status)
-    if (response.status === 401 && authToken.value) clearSession()
+    if (response.status === 401 && authToken.value && headers.Authorization === `Bearer ${authToken.value}`) clearSession()
     throw error
   }
   return payload
@@ -233,14 +274,9 @@ async function submitAuth() {
       closeDialog(authDialog)
       notify(`欢迎回来，${currentUser.value.displayName || currentUser.value.username}`)
       if (pendingRoom.value) {
-        selectedRoom.value = pendingRoom.value
+        const room = pendingRoom.value
         pendingRoom.value = null
-        bookingForm.value = { contactName: currentUser.value?.displayName || '', contactPhone: '' }
-        bookingQuantity.value = 1
-        bookingGuestIds.value = []
-        bookingError.value = ''
-        await loadGuests()
-        openDialog(bookingDialog)
+        await reserve(room)
       }
     }
   } catch (error) {
@@ -273,7 +309,7 @@ async function reserve(room) {
     return
   }
   selectedRoom.value = room
-  bookingForm.value = { contactName: currentUser.value?.displayName || '', contactPhone: '' }
+  bookingForm.value = { contactName: currentUser.value?.displayName || '', contactPhone: currentUser.value?.phone || '' }
   bookingQuantity.value = 1
   bookingGuestIds.value = []
   bookingError.value = ''
@@ -391,6 +427,7 @@ async function loadOrderDetail(orderNo) {
 
 async function openPage(nextPage) {
   menuOpen.value = false
+  if (nextPage === 'profile' && page.value === 'profile') return
   page.value = nextPage
   pageError.value = ''
   cancelResult.value = null
@@ -404,34 +441,111 @@ async function openPage(nextPage) {
   if (nextPage === 'notifications') await loadNotifications()
   if (nextPage === 'guests') await loadGuests()
   if (nextPage === 'reviews') await loadOrders()
-  if (nextPage === 'profile') await loadProfile()
-}
-
-async function loadProfile() {
-  profileBusy.value = true
-  profileError.value = ''
-  try {
-    const payload = await request('/auth/me', { headers: userHeaders() })
-    profileForm.value = { displayName: payload.data?.displayName || '', phone: payload.data?.phone || '' }
-  } catch (error) {
-    profileError.value = error.kind === 'network' ? '网络连接失败，请稍后重试' : error.message
-  } finally {
-    profileBusy.value = false
+  if (nextPage === 'profile') {
+    resetProfileDraft()
+    await loadProfile()
   }
 }
 
+async function loadProfile() {
+  if (profileLoading.value || profileBusy.value) return
+  const token = authToken.value
+  profileLoading.value = true
+  profile.value = null
+  profileError.value = ''
+  try {
+    const { data } = await request('/users/me', { headers: userHeaders() })
+    if (authToken.value !== token) return
+    profile.value = data
+    currentUser.value = { ...currentUser.value, displayName: data.displayName, phone: data.phone }
+    localStorage.setItem('homestay_user', JSON.stringify(currentUser.value))
+  } catch (error) {
+    if (authToken.value === token) profileError.value = error.message
+  } finally {
+    if (authToken.value === token) profileLoading.value = false
+  }
+}
+
+async function editProfile() {
+  startProfileEditor()
+  await nextTick()
+  profileNameInput.value?.focus()
+}
+
+function startProfileEditor() {
+  profileForm.value = Object.fromEntries(profileFields.map((key) => [key, profile.value[key] || '']))
+  profileError.value = ''
+  profileEditing.value = true
+}
+
+async function chooseProfileAvatar() {
+  if (!profileEditing.value) startProfileEditor()
+  await nextTick()
+  profileAvatarInput.value?.click()
+}
+
+async function changeProfileAvatar(event) {
+  const file = event.target.files[0]
+  event.target.value = ''
+  if (!file) return
+  const draft = profileForm.value
+  profileAvatarBusy.value = true
+  profileAvatarError.value = ''
+  try {
+    const avatar = await prepareProfileAvatar(file)
+    if (profileForm.value === draft) profileAvatarChange.value = avatar
+  } catch (error) {
+    if (profileForm.value === draft) profileAvatarError.value = error.message
+  } finally {
+    if (profileForm.value === draft) profileAvatarBusy.value = false
+  }
+}
+
+function removeProfileAvatar() {
+  profileAvatarChange.value = profile.value?.avatar ? '' : null
+  profileAvatarError.value = ''
+}
+
+function resetProfileDraft() {
+  profileEditing.value = false
+  profileForm.value = {}
+  profileAvatarChange.value = null
+  profileAvatarBusy.value = false
+  profileAvatarError.value = ''
+}
+
+async function closeProfileEditor() {
+  resetProfileDraft()
+  profileError.value = ''
+  await nextTick()
+  profileEditButton.value?.focus()
+}
+
 async function saveProfile() {
+  if (!profileEditing.value || profileBusy.value || profileAvatarBusy.value || !profileHasChanges.value || !profileForm.value.displayName.trim()) return
+  const token = authToken.value
+  const { displayName, phone, nickname, birthday, gender, email, homeCity } = profileForm.value
+  const body = {
+    displayName: displayName.trim(),
+    phone: phone.trim(),
+    details: { nickname: nickname.trim(), birthday: birthday || null, gender: gender || null, email: email.trim(), homeCity: homeCity.trim() },
+    avatar: profileAvatarChange.value
+  }
   profileBusy.value = true
   profileError.value = ''
   try {
-    const payload = await request('/users/me', { method: 'PUT', headers: userHeaders(), body: JSON.stringify(profileForm.value) })
-    currentUser.value = { ...currentUser.value, ...(payload.data || {}) }
+    const { data } = await request('/users/me', { method: 'PUT', headers: userHeaders(), body: JSON.stringify(body) })
+    if (authToken.value !== token) return
+    profile.value = { ...profile.value, ...data }
+    currentUser.value = { ...currentUser.value, displayName: data.displayName, phone: data.phone }
     localStorage.setItem('homestay_user', JSON.stringify(currentUser.value))
+    profileBusy.value = false
+    await closeProfileEditor()
     notify('个人资料已更新')
   } catch (error) {
-    profileError.value = error.kind === 'network' ? '网络连接失败，请稍后重试' : error.message
+    if (authToken.value === token) profileError.value = error.message
   } finally {
-    profileBusy.value = false
+    if (authToken.value === token) profileBusy.value = false
   }
 }
 
@@ -601,7 +715,7 @@ onMounted(() => { loadRooms(); if (authToken.value) loadNotifications() })
         <nav id="main-nav" class="nav-links" :class="{ open: menuOpen }" aria-label="主导航">
           <button type="button" @click="navigateHome('rooms')">探索房型</button>
           <button type="button" @click="navigateHome('story')">关于栖野</button>
-          <template v-if="currentUser">
+          <template v-if="currentUser && page !== 'profile'">
             <button type="button" @click="openPage('orders')">我的订单</button>
             <button type="button" class="notification-link" @click="openPage('notifications')">消息<span v-if="notificationUnread" class="notification-badge">{{ notificationUnread > 99 ? '99+' : notificationUnread }}</span></button>
             <button type="button" @click="openPage('guests')">房客资料</button>
@@ -735,8 +849,142 @@ onMounted(() => { loadRooms(); if (authToken.value) loadNotifications() })
       </section>
     </main>
 
+    <main v-else-if="page === 'profile'" id="main-content" class="profile-shell" tabindex="-1">
+      <div class="page-width profile-layout">
+        <nav class="profile-breadcrumb" aria-label="当前位置">
+          <button type="button" @click="navigateHome()">首页</button>
+          <ChevronRight :size="14" aria-hidden="true" />
+          <span>账户中心</span>
+        </nav>
+
+        <aside class="profile-sidebar">
+          <nav class="profile-nav" aria-label="账户导航">
+            <span class="profile-nav-item profile-nav-current" aria-current="page">
+              <UserRound :size="19" aria-hidden="true" />个人资料
+            </span>
+            <button v-for="link in accountLinks" :key="link.page" class="profile-nav-item" type="button" @click="openPage(link.page)">
+              <component :is="link.icon" :size="19" aria-hidden="true" />
+              <span>{{ link.label }}</span>
+              <span v-if="link.page === 'notifications' && notificationUnread" class="notification-badge" :aria-label="`${notificationUnread} 条未读消息`">{{ notificationUnread > 99 ? '99+' : notificationUnread }}</span>
+            </button>
+          </nav>
+        </aside>
+
+        <div class="profile-content">
+          <h1>个人资料</h1>
+          <section class="profile-identity" aria-label="账户概览">
+            <span class="profile-avatar" aria-hidden="true">
+              <img v-if="profileAvatar" :src="profileAvatar" alt="" />
+              <span v-else-if="profileInitial">{{ profileInitial }}</span>
+              <UserRound v-else :size="28" />
+            </span>
+            <div class="profile-identity-text">
+              <strong>{{ profileName }}</strong>
+              <p>登录账号 <b>{{ profile?.username || currentUser?.username }}</b></p>
+            </div>
+            <div v-if="profile" class="profile-avatar-actions">
+              <input v-if="profileEditing" ref="profileAvatarInput" type="file" hidden accept="image/jpeg,image/png,image/webp" @change="changeProfileAvatar" />
+              <button class="secondary-button profile-avatar-button" type="button" :disabled="profileBusy || profileAvatarBusy" @click="chooseProfileAvatar">
+                <Camera :size="16" aria-hidden="true" />{{ profileAvatarBusy ? '读取中…' : profileAvatar ? '更换头像' : '上传头像' }}
+              </button>
+              <button v-if="profileEditing && profileAvatar" class="profile-avatar-remove" type="button" aria-label="移除头像" title="移除头像" :disabled="profileBusy || profileAvatarBusy" @click="removeProfileAvatar">
+                <Trash2 :size="17" aria-hidden="true" />
+              </button>
+            </div>
+          </section>
+          <p v-if="profileAvatarError" class="form-error profile-avatar-error" role="alert">{{ profileAvatarError }}</p>
+
+          <div v-if="profileLoading" class="loading-state" role="status">正在加载个人资料…</div>
+          <div v-else-if="!profile" class="empty-state" role="alert">
+            <strong>暂时无法加载个人资料</strong>
+            <span>{{ profileError }}</span>
+            <button class="secondary-button" type="button" @click="loadProfile">重新加载</button>
+          </div>
+
+          <template v-else>
+            <section class="profile-section" aria-labelledby="profile-details-title">
+              <div class="profile-section-heading">
+                <h2 id="profile-details-title">个人信息</h2>
+                <button v-if="!profileEditing" ref="profileEditButton" class="secondary-button profile-edit" type="button" :disabled="profileBusy" @click="editProfile">
+                  <Pencil :size="16" aria-hidden="true" />编辑资料
+                </button>
+              </div>
+              <form v-if="profileEditing" class="profile-form" @submit.prevent="saveProfile">
+                <fieldset class="profile-fields" :disabled="profileBusy">
+                  <label for="profile-display-name">姓名<input id="profile-display-name" ref="profileNameInput" v-model="profileForm.displayName" autocomplete="name" maxlength="80" required /></label>
+                  <label for="profile-nickname">昵称 <span>（选填）</span><input id="profile-nickname" v-model="profileForm.nickname" autocomplete="nickname" maxlength="40" /></label>
+                  <label for="profile-birthday">生日 <span>（选填）</span><input id="profile-birthday" v-model="profileForm.birthday" type="date" autocomplete="bday" :max="maxBirthday" /></label>
+                  <label for="profile-gender">性别 <span>（选填）</span>
+                    <select id="profile-gender" v-model="profileForm.gender">
+                      <option value="">未填写</option>
+                      <option v-for="(label, value) in profileGenders" :key="value" :value="value">{{ label }}</option>
+                    </select>
+                  </label>
+                  <label for="profile-home-city">常住城市 <span>（选填）</span><input id="profile-home-city" v-model="profileForm.homeCity" autocomplete="address-level2" maxlength="80" /></label>
+                </fieldset>
+                <fieldset class="profile-fields profile-contact-fields" :disabled="profileBusy">
+                  <legend>联系方式</legend>
+                  <label for="profile-phone">手机号 <span>（选填）</span><input id="profile-phone" v-model="profileForm.phone" type="tel" inputmode="tel" autocomplete="tel" maxlength="32" /></label>
+                  <label for="profile-email">邮箱 <span>（选填）</span><input id="profile-email" v-model="profileForm.email" type="email" autocomplete="email" maxlength="254" /></label>
+                </fieldset>
+                <p v-if="profileError" class="form-error" role="alert">{{ profileError }}</p>
+                <div class="profile-form-actions">
+                  <button class="secondary-button" type="button" :disabled="profileBusy" @click="closeProfileEditor">取消</button>
+                  <button class="primary-button" type="submit" :disabled="profileBusy || profileAvatarBusy || !profileHasChanges || !profileForm.displayName?.trim()">{{ profileBusy ? '保存中…' : '保存资料' }}</button>
+                </div>
+              </form>
+              <dl v-else class="profile-details">
+                <div>
+                  <dt>姓名</dt>
+                  <dd>{{ profile.displayName || '未填写' }}</dd>
+                </div>
+                <div>
+                  <dt>昵称</dt>
+                  <dd>{{ profile.nickname || '未填写' }}</dd>
+                </div>
+                <div>
+                  <dt>生日</dt>
+                  <dd><time v-if="profile.birthday" :datetime="profile.birthday">{{ birthdayDate.format(new Date(profile.birthday)) }}</time><span v-else>未填写</span></dd>
+                </div>
+                <div>
+                  <dt>性别</dt>
+                  <dd>{{ profileGenders[profile.gender] || '未填写' }}</dd>
+                </div>
+                <div>
+                  <dt>常住城市</dt>
+                  <dd>{{ profile.homeCity || '未填写' }}</dd>
+                </div>
+              </dl>
+            </section>
+
+            <section v-if="!profileEditing" class="profile-section" aria-labelledby="profile-contact-title">
+              <div class="profile-section-heading"><h2 id="profile-contact-title">联系方式</h2></div>
+              <dl class="profile-details">
+                <div><dt>预订手机号</dt><dd>{{ maskedProfilePhone }}</dd></div>
+                <div><dt>邮箱</dt><dd>{{ profile.email || '未填写' }}</dd></div>
+              </dl>
+            </section>
+
+            <section class="profile-section" aria-labelledby="profile-record-title">
+              <div class="profile-section-heading"><h2 id="profile-record-title">账户记录</h2></div>
+              <dl class="profile-records">
+                <div>
+                  <dt><CalendarDays :size="17" aria-hidden="true" />注册日期</dt>
+                  <dd><time v-if="profile.createdAt" :datetime="profile.createdAt">{{ registrationDate.format(new Date(profile.createdAt)) }}</time><span v-else>—</span></dd>
+                </div>
+                <div>
+                  <dt><Clock3 :size="17" aria-hidden="true" />最近登录</dt>
+                  <dd><time v-if="profile.lastLoginAt" :datetime="profile.lastLoginAt">{{ formatDate(profile.lastLoginAt) }}</time><span v-else>—</span></dd>
+                </div>
+              </dl>
+            </section>
+          </template>
+        </div>
+      </div>
+    </main>
+
     <main v-else id="main-content" class="account-shell" tabindex="-1">
-      <section class="account-hero"><p class="eyebrow">QIYE ACCOUNT</p><h1>{{ page === 'orders' ? '我的订单' : page === 'order-detail' ? '订单详情' : page === 'payment' ? '支付订单' : page === 'notifications' ? '消息中心' : page === 'guests' ? '房客资料' : page === 'reviews' ? '完成你的评价' : page === 'profile' ? '个人资料' : '栖野账户' }}</h1><p>你好，{{ currentUser?.displayName || currentUser?.username }}。你的山野旅程都在这里。</p></section>
+      <section class="account-hero"><p class="eyebrow">QIYE ACCOUNT</p><h1>{{ page === 'orders' ? '我的订单' : page === 'order-detail' ? '订单详情' : page === 'payment' ? '支付订单' : page === 'notifications' ? '消息中心' : page === 'guests' ? '房客资料' : page === 'reviews' ? '完成你的评价' : '栖野账户' }}</h1><p>你好，{{ currentUser?.displayName || currentUser?.username }}。你的山野旅程都在这里。</p></section>
       <section class="account-content">
         <div v-if="pageError" class="error-banner" role="alert"><span>{{ pageError }}</span><button type="button" @click="retryPage">重试</button></div>
 
@@ -778,10 +1026,6 @@ onMounted(() => { loadRooms(); if (authToken.value) loadNotifications() })
           <div class="page-heading"><div><p class="eyebrow">TRAVEL COMPANIONS</p><h2>房客资料</h2><p>证件信息会加密保存，页面仅展示脱敏结果。</p></div><button class="primary-button" type="button" @click="startGuestCreate">+ 新增房客</button></div>
           <div v-if="guestsBusy && !guestsList.length" class="loading-state" role="status">正在加载房客资料…</div><div v-else-if="!guestsList.length && !guestFormOpen" class="empty-state"><strong>还没有房客资料</strong><span>保存常用同行人，预订时更方便。</span><button class="primary-button" type="button" @click="startGuestCreate">新增第一位房客</button></div><div v-else class="guest-grid"><article v-for="guest in guestsList" :key="guest.id" class="guest-card"><div class="guest-avatar">{{ guest.name?.slice(0, 1) }}</div><div class="guest-info"><h3>{{ guest.name }}</h3><p>{{ guest.phone || '未填写手机号' }}</p><p>{{ guest.idType }} · {{ guest.idNoMasked }}</p><p v-if="guest.remark">{{ guest.remark }}</p></div><div class="guest-actions"><button class="secondary-button" type="button" @click="startGuestEdit(guest)">编辑</button><button class="danger-button" type="button" @click="deleteGuest(guest)">删除</button></div></article></div>
           <form v-if="guestFormOpen" class="inline-form-card" @submit.prevent="saveGuest"><div class="page-heading compact-heading"><div><p class="eyebrow">{{ editingGuestId ? 'UPDATE PROFILE' : 'NEW PROFILE' }}</p><h2>{{ editingGuestId ? '编辑房客' : '新增房客' }}</h2></div><button class="text-button" type="button" @click="guestFormOpen = false">关闭</button></div><div class="form-grid"><label for="guest-name">姓名<input id="guest-name" v-model="guestForm.name" autocomplete="name" required /></label><label for="guest-gender">性别<select id="guest-gender" v-model="guestForm.gender" autocomplete="sex"><option value="">请选择</option><option value="FEMALE">女</option><option value="MALE">男</option><option value="OTHER">其他</option></select></label><label for="guest-phone">手机号<input id="guest-phone" v-model="guestForm.phone" type="tel" autocomplete="tel" /></label><label for="guest-id-type">证件类型<select id="guest-id-type" v-model="guestForm.idType"><option value="ID_CARD">居民身份证</option><option value="PASSPORT">护照</option><option value="OTHER">其他</option></select></label><label for="guest-id-no">{{ editingGuestId ? '更新证件号码（可留空）' : '证件号码' }}<input id="guest-id-no" v-model="guestForm.idNo" inputmode="text" :required="!editingGuestId" :placeholder="editingGuestId ? '留空则保留原证件' : '请输入证件号码'" /></label><label for="guest-remark">备注<textarea id="guest-remark" v-model="guestForm.remark" rows="2" maxlength="255"></textarea></label></div><p v-if="guestError" class="form-error" role="alert">{{ guestError }}</p><button class="primary-button" type="submit" :disabled="guestsBusy">{{ guestsBusy ? '保存中…' : '保存资料' }}</button></form>
-        </template>
-
-        <template v-else-if="page === 'profile'">
-          <div class="review-layout"><div class="review-card"><p class="eyebrow">YOUR PROFILE</p><h2>个人资料</h2><form class="review-form" @submit.prevent="saveProfile"><label for="profile-username">账号<input id="profile-username" :value="currentUser?.username" disabled /></label><label for="profile-display-name">姓名<input id="profile-display-name" v-model="profileForm.displayName" required /></label><label for="profile-phone">手机号<input id="profile-phone" v-model="profileForm.phone" type="tel" autocomplete="tel" /></label><p v-if="profileError" class="form-error" role="alert">{{ profileError }}</p><button class="primary-button" type="submit" :disabled="profileBusy">{{ profileBusy ? '保存中…' : '保存资料' }}</button></form></div><aside class="review-help"><h3>账户信息</h3><p>修改后的资料会用于下次预订和订单联系人。</p><button class="secondary-button full-width" type="button" @click="logout">退出登录</button></aside></div>
         </template>
 
         <template v-else-if="page === 'reviews'">
