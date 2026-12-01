@@ -1,9 +1,10 @@
 <script setup>
 import { computed, nextTick, onMounted, ref } from 'vue'
+import { ArrowDown, ArrowRight, ArrowUpRight, BedDouble, CalendarDays, DoorOpen, MapPin, Menu, Search, Trees, UserRound, UsersRound, X } from '@lucide/vue'
 
 const api = import.meta.env.VITE_API_BASE_URL || '/api/v1'
 const menuOpen = ref(false)
-const activeFilter = ref('全部')
+const activeFilter = ref('全部房型')
 const today = import.meta.env.VITE_TEST_TODAY || new Date().toISOString().slice(0, 10)
 const addDays = (date, days) => { const value = new Date(`${date}T00:00:00Z`); value.setUTCDate(value.getUTCDate() + days); return value.toISOString().slice(0, 10) }
 const checkIn = ref(addDays(today, 1))
@@ -11,6 +12,8 @@ const checkOut = ref(addDays(today, 3))
 const guests = ref(2)
 const toast = ref('')
 const loadingRooms = ref(false)
+const roomsError = ref('')
+const appliedStay = ref(null)
 const authBusy = ref(false)
 const bookingBusy = ref(false)
 const authError = ref('')
@@ -54,13 +57,35 @@ const profileBusy = ref(false)
 const profileError = ref('')
 const profileForm = ref({ displayName: '', phone: '' })
 
-const filters = ['全部', '山景房', '溪景房', '整栋包院']
-const filteredRooms = computed(() => activeFilter.value === '全部'
-  ? rooms.value
-  : rooms.value.filter((room) => {
-    const keyword = activeFilter.value.replace('房', '')
-    return room.tag.includes(keyword) || room.name.includes(keyword) || room.type.includes(keyword)
-  }))
+const filters = [
+  { label: '全部房型' },
+  { label: '山景房', pattern: /山景|松林/ },
+  { label: '溪景房', pattern: /溪景|溪流|溪畔/ },
+  { label: '整栋包院', pattern: /整栋|包院|小院/ }
+]
+const samplePhotos = {
+  '/assets/room-warm.svg': '/assets/pine-room.webp',
+  '/assets/room-stream.svg': '/assets/stream-room.webp',
+  '/assets/courtyard.svg': '/assets/garden-villa.webp'
+}
+const filteredRooms = computed(() => {
+  const pattern = filters.find(({ label }) => label === activeFilter.value)?.pattern
+  return pattern ? rooms.value.filter((room) => pattern.test(`${room.name} ${room.description || ''}`)) : rooms.value
+})
+const earliestCheckout = computed(() => checkIn.value ? addDays(checkIn.value, 1) : today)
+const latestCheckout = computed(() => checkIn.value ? addDays(checkIn.value, 366) : undefined)
+const stayChanged = computed(() => appliedStay.value && (
+  checkIn.value !== appliedStay.value.checkIn ||
+  checkOut.value !== appliedStay.value.checkOut ||
+  guests.value !== appliedStay.value.guests
+))
+const stayNights = computed(() => appliedStay.value
+  ? (Date.parse(appliedStay.value.checkOut) - Date.parse(appliedStay.value.checkIn)) / 86400000
+  : 0)
+const priceFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
+const dateFormat = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', timeZone: 'UTC' })
+const formatPrice = (value) => priceFormat.format(value)
+const formatStayDate = (value) => dateFormat.format(new Date(value))
 const completedOrders = computed(() => orders.value.filter((order) => order.status === 'COMPLETED'))
 const paymentStatusLabel = computed(() => ({ PENDING: '待支付', SUCCESS: '支付成功', FAILED: '支付失败', CANCELLED: '支付已取消', EXPIRED: '支付已过期' }[selectedPayment.value?.status] || selectedPayment.value?.status || '待支付'))
 
@@ -87,6 +112,27 @@ function closeDialog(dialog) {
   if (target?.open) target.close()
 }
 function scrollTop() { window.scrollTo({ top: 0, behavior: 'smooth' }) }
+async function navigateHome(section) {
+  const alreadyHome = page.value === 'home'
+  page.value = 'home'
+  menuOpen.value = false
+  if (section) {
+    if (!alreadyHome) await nextTick()
+    document.getElementById(section)?.scrollIntoView()
+  } else {
+    scrollTop()
+  }
+}
+
+function updateCheckout() {
+  if (checkIn.value && checkOut.value < earliestCheckout.value) checkOut.value = earliestCheckout.value
+}
+
+function useRoomFallback(event, room) {
+  room.image = room.stockImage || ''
+  room.isSample = Boolean(room.stockImage)
+  if (room.image && event.target.getAttribute('src') === room.image) room.image = ''
+}
 
 function clearSession(message = '登录状态已过期，请重新登录') {
   authToken.value = ''
@@ -132,21 +178,27 @@ function showAuth(mode = 'login') {
 
 async function loadRooms() {
   loadingRooms.value = true
+  roomsError.value = ''
+  const stay = { checkIn: checkIn.value, checkOut: checkOut.value, guests: guests.value }
   try {
-    const query = new URLSearchParams({ checkIn: checkIn.value, checkOut: checkOut.value, guests: String(guests.value) })
+    const query = new URLSearchParams(stay)
     const payload = await request(`/room-types?${query}`)
-    rooms.value = Array.isArray(payload.data) ? payload.data.map((room) => ({
-      id: room.id,
-      name: room.name,
-      type: room.description || room.bedType || '舒适房型',
-      price: Number(room.price),
-      tag: room.availableCount > 0 ? '可立即预订' : '即将满房',
-      image: room.coverImage || '/assets/room-warm.svg',
-      availableCount: Number(room.availableCount || 0)
-    })) : []
+    rooms.value = Array.isArray(payload.data) ? payload.data.map((room) => {
+      const stockImage = samplePhotos[room.coverImage]
+      const photo = (!stockImage && room.coverImage) || room.images?.find((item) => item.imageUrl)?.imageUrl
+      return {
+        ...room,
+        price: Number(room.price),
+        image: photo || stockImage,
+        stockImage,
+        isSample: !photo && Boolean(stockImage),
+        availableCount: Number(room.availableCount || 0)
+      }
+    }) : []
+    appliedStay.value = stay
   } catch (error) {
     rooms.value = []
-    notify(error.kind === 'network' ? '网络连接失败，暂时无法查询房源' : error.message)
+    roomsError.value = error.kind === 'network' ? '网络连接失败，请稍后再试。' : error.message
   } finally {
     loadingRooms.value = false
   }
@@ -181,6 +233,7 @@ async function submitAuth() {
         bookingForm.value = { contactName: currentUser.value?.displayName || '', contactPhone: '' }
         bookingQuantity.value = 1
         bookingGuestIds.value = []
+        bookingError.value = ''
         await loadGuests()
         openDialog(bookingDialog)
       }
@@ -204,14 +257,11 @@ async function searchRooms() {
     return
   }
   await loadRooms()
-  notify(`已为你查找 ${checkIn.value} 至 ${checkOut.value} 的房源`)
+  if (page.value === 'home') await navigateHome('rooms')
 }
 
 async function reserve(room) {
-  if (!room.availableCount) {
-    notify('这个房型当前没有可售房间')
-    return
-  }
+  if (!room.availableCount || stayChanged.value || !appliedStay.value) return
   if (!authToken.value) {
     pendingRoom.value = room
     showAuth('login')
@@ -235,7 +285,7 @@ async function submitBooking() {
     const payload = await request('/reservations', {
       method: 'POST',
       headers: userHeaders({ 'Idempotency-Key': idempotencyKey }),
-      body: JSON.stringify({ checkIn: checkIn.value, checkOut: checkOut.value, guests: guests.value, contactName: bookingForm.value.contactName, contactPhone: bookingForm.value.contactPhone, items: [{ roomTypeId: selectedRoom.value.id, quantity: Number(bookingQuantity.value) }], guestIds: bookingGuestIds.value.map(Number) })
+      body: JSON.stringify({ ...appliedStay.value, contactName: bookingForm.value.contactName, contactPhone: bookingForm.value.contactPhone, items: [{ roomTypeId: selectedRoom.value.id, quantity: Number(bookingQuantity.value) }], guestIds: bookingGuestIds.value.map(Number) })
     })
     const orderNo = payload.data.orderNo
     const payment = await request(`/reservations/${orderNo}/payments`, { method: 'POST', headers: userHeaders() })
@@ -516,31 +566,151 @@ onMounted(() => { loadRooms(); if (authToken.value) loadNotifications() })
 
 <template>
   <div class="site-shell">
-    <header class="topbar" :class="{ 'topbar-solid': page !== 'home' }">
-      <button class="brand" type="button" aria-label="返回栖野首页" @click="page = 'home'; menuOpen = false; scrollTop()"><span class="brand-mark">栖</span><span><strong>栖野</strong><small>Q I Y E  H O M E S T A Y</small></span></button>
-      <button class="menu-toggle" type="button" aria-label="打开导航" :aria-expanded="menuOpen" @click="menuOpen = !menuOpen">☰</button>
-      <nav class="nav-links" :class="{ open: menuOpen }" aria-label="主导航">
-        <button type="button" @click="page = 'home'; menuOpen = false; scrollTop()">精选房型</button>
-        <button v-if="currentUser" type="button" @click="openPage('orders')">我的订单</button>
-        <button v-if="currentUser" type="button" class="notification-link" @click="openPage('notifications')">消息<span v-if="notificationUnread" class="notification-badge">{{ notificationUnread > 99 ? '99+' : notificationUnread }}</span></button>
-        <button v-if="currentUser" type="button" @click="openPage('guests')">房客资料</button>
-        <button v-if="currentUser" type="button" @click="openPage('reviews')">我的评价</button>
-        <button v-if="currentUser" type="button" @click="openPage('profile')">个人资料</button>
-        <button v-else class="login-link" type="button" @click="showAuth('login')">登录 / 注册</button>
-        <button v-if="currentUser" class="login-link" type="button" @click="logout">{{ currentUser.displayName || currentUser.username }} · 退出</button>
-      </nav>
+    <a class="skip-link" href="#main-content">跳到主要内容</a>
+    <header class="topbar" @keydown.esc="menuOpen = false">
+      <div class="topbar-inner">
+        <button class="brand" type="button" aria-label="返回栖野首页" @click="navigateHome()">
+          <span class="brand-mark"><Trees :size="22" aria-hidden="true" /></span>
+          <span class="brand-wordmark"><strong>栖野民宿</strong><small>QIYE HOMESTAY</small></span>
+        </button>
+        <nav id="main-nav" class="nav-links" :class="{ open: menuOpen }" aria-label="主导航">
+          <button type="button" @click="navigateHome('rooms')">探索房型</button>
+          <button type="button" @click="navigateHome('story')">关于栖野</button>
+          <template v-if="currentUser">
+            <button type="button" @click="openPage('orders')">我的订单</button>
+            <button type="button" class="notification-link" @click="openPage('notifications')">消息<span v-if="notificationUnread" class="notification-badge">{{ notificationUnread > 99 ? '99+' : notificationUnread }}</span></button>
+            <button type="button" @click="openPage('guests')">房客资料</button>
+            <button type="button" @click="openPage('reviews')">我的评价</button>
+            <button type="button" @click="openPage('profile')">个人资料</button>
+          </template>
+        </nav>
+        <div class="nav-actions">
+          <button v-if="currentUser" class="login-link" type="button" @click="logout"><UserRound :size="16" aria-hidden="true" /><span>退出登录</span></button>
+          <button v-else class="login-link" type="button" @click="showAuth('login')"><UserRound :size="16" aria-hidden="true" /><span>登录 / 注册</span></button>
+          <button class="menu-toggle" type="button" :aria-label="menuOpen ? '关闭导航' : '打开导航'" :aria-expanded="menuOpen" aria-controls="main-nav" @click="menuOpen = !menuOpen">
+            <X v-if="menuOpen" :size="21" aria-hidden="true" /><Menu v-else :size="21" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
     </header>
 
-    <main v-if="page === 'home'" id="top">
-      <section class="hero" aria-labelledby="hero-title"><div class="hero-copy"><p class="eyebrow">STAY CLOSE TO NATURE</p><h1 id="hero-title">把日子<br /><em>住进风景里。</em></h1><p class="hero-intro">在山与溪之间，留一晚给自己。推开窗是晨雾，晚风里有松木香。</p><a class="text-link" href="#rooms">查看可售房型 <span>↗</span></a></div><div class="hero-card"><span class="hero-card-label">THIS WEEKEND</span><strong>山野慢生活</strong><p>一间房，一场日落，和一段不被打扰的时间。</p><span class="hero-card-link">探索栖野手记 <b>↗</b></span></div><div class="hero-note"><span class="note-line"></span><span>浙江 · 莫干山<br />距离城市 1.5 小时</span></div></section>
-      <section class="search-panel" aria-label="查询房源"><form @submit.prevent="searchRooms"><div class="field"><label for="check-in">入住日期</label><input id="check-in" v-model="checkIn" name="checkIn" type="date" :min="today" required /></div><div class="field"><label for="check-out">离店日期</label><input id="check-out" v-model="checkOut" name="checkOut" type="date" :min="checkIn" required /></div><div class="field guests-field"><label for="guests">入住人数</label><select id="guests" v-model="guests" name="guests"><option :value="1">1 位成人</option><option :value="2">2 位成人</option><option :value="3">3 位成人</option><option :value="4">4 位成人</option></select></div><button class="search-button" type="submit" :disabled="loadingRooms">{{ loadingRooms ? '查询中…' : '查询房源' }} <span>→</span></button></form></section>
-      <section class="trust-strip" aria-label="栖野服务承诺"><div><span class="trust-icon">✦</span><strong>真实房态</strong><small>实时查询可售房间</small></div><div><span class="trust-icon">⌁</span><strong>灵活取消</strong><small>入住前可查看规则</small></div><div><span class="trust-icon">◌</span><strong>安心入住</strong><small>全程保护个人资料</small></div><div><span class="trust-icon">↗</span><strong>慢生活指南</strong><small>为你准备周边灵感</small></div></section>
-      <section id="rooms" class="section room-section" aria-labelledby="rooms-title"><div class="section-heading"><div><p class="eyebrow">A PLACE TO EXHALE</p><h2 id="rooms-title">住一晚，<br /><em>慢下来。</em></h2></div><p class="section-description">每一间房都朝向风景，保留了木头、阳光和安静。<br />选一处喜欢的角落，剩下的交给时间。</p></div><div class="filter-row" role="tablist" aria-label="房型筛选"><button v-for="filter in filters" :key="filter" type="button" :class="{ active: activeFilter === filter }" role="tab" :aria-selected="activeFilter === filter" @click="activeFilter = filter">{{ filter }}</button><span class="result-count">{{ filteredRooms.length }} 间房型</span></div><div v-if="loadingRooms" class="loading-state" role="status">正在查询可用房型…</div><div v-else-if="!rooms.length" class="empty-state"><strong>暂时没有可用房型</strong><span>请调整入住日期后重新查询。</span></div><div v-else class="room-grid"><article v-for="room in filteredRooms" :key="room.id" class="room-card"><div class="room-image"><img :src="room.image" :alt="room.name" width="640" height="512" loading="lazy" /><span class="room-tag">{{ room.tag }}</span><button class="heart" type="button" :aria-label="`收藏${room.name}`">♡</button></div><div class="room-body"><div><h3>{{ room.name }}</h3><p>{{ room.type }}</p><div class="room-meta"><span>◌ {{ room.availableCount ? `可售 ${room.availableCount} 间` : '今日满房' }}</span><span>⌂ 含基础设施</span></div></div><div class="room-price"><strong>¥{{ room.price.toLocaleString() }}</strong><span>/ 晚起</span></div></div><button class="room-cta" type="button" :disabled="!room.availableCount" @click="reserve(room)">{{ room.availableCount ? '立即预订' : '暂时满房' }} <span>↗</span></button></article></div></section>
-      <section id="story" class="story-section section"><div class="story-image"><img src="/assets/mountain-dawn.svg" alt="山间小屋与树林" width="800" height="752" loading="lazy" /><span class="vertical-caption">THE ART OF SLOW LIVING</span></div><div class="story-copy"><p class="eyebrow">OUR PHILOSOPHY</p><h2>不赶路，<br /><em>去感受路。</em></h2><p>栖野不是一个“打卡地”。我们把房子藏在山里，让每一次到来都像回到一个久违的朋友家。</p><p>早起听鸟鸣，午后在院子里晒太阳，夜里看一场没有剪辑的星空。</p><a class="outlined-link" href="#journal">读读我们的故事 <span>↗</span></a></div></section>
-      <section id="journal" class="journal-section section" aria-labelledby="journal-title"><div class="section-heading compact"><div><p class="eyebrow">FROM THE MOUNTAIN</p><h2 id="journal-title">山野手记</h2></div><a class="text-link" href="#journal">查看全部 <span>↗</span></a></div><div class="journal-grid"><article><div class="journal-icon">☼</div><p class="journal-date">01 / 旅行灵感</p><h3>在莫干山，找到一段不被打扰的时间</h3><a href="#journal">阅读手记 →</a></article><article><div class="journal-icon">⌁</div><p class="journal-date">02 / 栖野日常</p><h3>一杯咖啡的时间，足够看完一场云</h3><a href="#journal">阅读手记 →</a></article><article><div class="journal-icon">✳</div><p class="journal-date">03 / 慢食光</p><h3>跟着当季食材，吃一顿山里的晚餐</h3><a href="#journal">阅读手记 →</a></article></div></section><section class="promise-strip"><p>“愿你每次离开栖野，<br /><em>都比来时更接近自己。”</em></p><span>— 栖野主理人</span></section>
+    <main v-if="page === 'home'" id="main-content" class="home-page" tabindex="-1">
+      <section class="hero" aria-labelledby="hero-title">
+        <picture class="hero-media">
+          <source media="(max-width: 640px)" srcset="/assets/forest-stay-mobile.webp" />
+          <img src="/assets/forest-stay.webp" alt="" width="1920" height="1000" fetchpriority="high" />
+        </picture>
+        <div class="page-width hero-inner">
+          <div class="hero-copy">
+            <p class="hero-location"><MapPin :size="17" aria-hidden="true" /> 浙江 · 莫干山</p>
+            <h1 id="hero-title">莫干山民宿</h1>
+            <p class="hero-intro">在竹海和溪流之间，过几天山居生活。</p>
+            <button class="hero-link" type="button" @click="navigateHome('rooms')">探索房型 <ArrowDown :size="16" aria-hidden="true" /></button>
+          </div>
+        </div>
+      </section>
+
+      <section id="stay-search" class="page-width search-panel" aria-label="查询房源">
+        <form id="stay-form" @submit.prevent="searchRooms">
+          <div class="search-field">
+            <CalendarDays class="search-field-icon" :size="21" aria-hidden="true" />
+            <div class="search-field-value">
+              <label for="check-in">入住日期</label>
+              <input id="check-in" v-model="checkIn" name="checkIn" type="date" :min="today" required @change="updateCheckout" />
+            </div>
+          </div>
+          <div class="search-field">
+            <CalendarDays class="search-field-icon" :size="21" aria-hidden="true" />
+            <div class="search-field-value">
+              <label for="check-out">离店日期</label>
+              <input id="check-out" v-model="checkOut" name="checkOut" type="date" :min="earliestCheckout" :max="latestCheckout" required />
+            </div>
+          </div>
+          <div class="search-field search-field-guests">
+            <UsersRound class="search-field-icon" :size="21" aria-hidden="true" />
+            <div class="search-field-value">
+              <label for="guests">入住人数</label>
+              <select id="guests" v-model="guests" name="guests">
+                <option v-for="count in 6" :key="count" :value="count">{{ count }} 位住客</option>
+              </select>
+            </div>
+          </div>
+          <button class="search-button" type="submit" :disabled="loadingRooms">
+            <Search :size="19" aria-hidden="true" />{{ loadingRooms ? '查询中…' : '查询房源' }}
+          </button>
+        </form>
+      </section>
+
+      <section id="rooms" class="page-width room-section" aria-labelledby="rooms-title">
+        <div class="rooms-heading">
+          <div>
+            <h2 id="rooms-title">精选房型</h2>
+            <p v-if="appliedStay && !roomsError && !loadingRooms" class="room-results" aria-live="polite">
+              {{ formatStayDate(appliedStay.checkIn) }}至{{ formatStayDate(appliedStay.checkOut) }} · {{ stayNights }} 晚 · {{ filteredRooms.length }} 种房型
+            </p>
+            <p v-else>山景客房、溪畔双床与独栋小院。</p>
+          </div>
+          <div class="filter-row" role="group" aria-label="房型筛选">
+            <button v-for="filter in filters" :key="filter.label" type="button" :aria-pressed="activeFilter === filter.label" @click="activeFilter = filter.label">{{ filter.label }}</button>
+          </div>
+        </div>
+        <p v-if="stayChanged && !loadingRooms && !roomsError" class="search-message" role="status">入住条件已更新，请重新查询房源。</p>
+        <div v-if="loadingRooms" class="loading-state" role="status">正在查询房源…</div>
+        <div v-else-if="roomsError" class="empty-state" role="alert">
+          <strong>暂时无法加载房源</strong>
+          <span>{{ roomsError }}</span>
+          <button class="secondary-button" type="submit" form="stay-form">重新查询</button>
+        </div>
+        <div v-else-if="!rooms.length" class="empty-state">
+          <strong>没有符合条件的房型</strong>
+          <span>调整入住日期或入住人数后再找找。</span>
+          <button class="secondary-button" type="button" @click="navigateHome('stay-search')">调整入住条件</button>
+        </div>
+        <div v-else-if="!filteredRooms.length" class="empty-state">
+          <strong>这个分类暂无房型</strong>
+          <button class="secondary-button" type="button" @click="activeFilter = '全部房型'">查看全部房型</button>
+        </div>
+        <div v-else class="room-grid">
+          <article v-for="room in filteredRooms" :key="room.id" class="room-card">
+            <div class="room-image">
+              <img v-if="room.image" :src="room.image" :alt="room.isSample ? '' : room.name" width="840" height="600" loading="lazy" @error="useRoomFallback($event, room)" />
+              <div v-else class="room-placeholder"><BedDouble :size="32" aria-hidden="true" /><span>暂无房型照片</span></div>
+              <span class="room-tag" :class="{ 'room-tag-sold-out': !room.availableCount }">{{ room.availableCount ? `可订 · 剩余 ${room.availableCount} 间` : '所选日期已满房' }}</span>
+              <span v-if="room.isSample && room.image" class="sample-label">房型示意图</span>
+            </div>
+            <div class="room-body">
+              <h3>{{ room.name }}</h3>
+              <p v-if="room.description" class="room-description">{{ room.description }}</p>
+              <ul class="room-meta" aria-label="房型信息">
+                <li v-if="room.bedType"><BedDouble :size="16" aria-hidden="true" />{{ room.bedType }}</li>
+                <li v-if="room.maxGuests"><UsersRound :size="16" aria-hidden="true" />最多 {{ room.maxGuests }} 位</li>
+                <li v-if="room.area"><DoorOpen :size="16" aria-hidden="true" />{{ room.area }} m²</li>
+              </ul>
+              <div class="room-card-footer">
+                <div class="room-price"><strong>¥{{ formatPrice(room.price) }}</strong><span> / 晚</span></div>
+                <button class="room-cta" type="button" :disabled="!room.availableCount || stayChanged" @click="reserve(room)">
+                  {{ room.availableCount ? '立即预订' : '暂时满房' }}<ArrowUpRight v-if="room.availableCount" :size="16" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section id="story" class="story-section" aria-labelledby="story-title">
+        <div class="page-width story-inner">
+          <div class="story-image"><img src="/assets/bamboo-walk.webp" alt="竹林间的石阶小径" width="1050" height="800" loading="lazy" /></div>
+          <div class="story-copy">
+            <p class="story-location"><MapPin :size="16" aria-hidden="true" /> 浙江省湖州市德清县莫干山镇</p>
+            <h2 id="story-title">在山里慢下来</h2>
+            <p>早上沿竹林步道散步，午后在院子里晒太阳。两人同行可以选山景大床房，和家人朋友一起来，也可以包下一整栋小院。</p>
+            <button class="story-link" type="button" @click="navigateHome('rooms')">查看房型 <ArrowRight :size="17" aria-hidden="true" /></button>
+          </div>
+        </div>
+      </section>
     </main>
 
-    <main v-else class="account-shell">
+    <main v-else id="main-content" class="account-shell" tabindex="-1">
       <section class="account-hero"><p class="eyebrow">QIYE ACCOUNT</p><h1>{{ page === 'orders' ? '我的订单' : page === 'order-detail' ? '订单详情' : page === 'payment' ? '支付订单' : page === 'notifications' ? '消息中心' : page === 'guests' ? '房客资料' : page === 'reviews' ? '完成你的评价' : page === 'profile' ? '个人资料' : '栖野账户' }}</h1><p>你好，{{ currentUser?.displayName || currentUser?.username }}。你的山野旅程都在这里。</p></section>
       <section class="account-content">
         <div v-if="pageError" class="error-banner" role="alert"><span>{{ pageError }}</span><button type="button" @click="retryPage">重试</button></div>
@@ -548,7 +718,7 @@ onMounted(() => { loadRooms(); if (authToken.value) loadNotifications() })
         <template v-if="page === 'orders'">
           <div v-if="pageBusy" class="loading-state" role="status">正在加载订单…</div>
           <div v-else-if="!orders.length" class="empty-state"><strong>还没有订单</strong><span>去精选房型选一处喜欢的角落吧。</span><button class="primary-button" type="button" @click="page = 'home'; scrollTop()">浏览房型</button></div>
-          <div v-else class="orders-page-list"><article v-for="order in orders" :key="order.orderNo" class="order-card"><div class="order-card-head"><div><p class="eyebrow">ORDER {{ order.orderNo }}</p><h2>{{ order.checkIn }} → {{ order.checkOut }}</h2><p>{{ order.contactName }} · {{ order.roomCount }} 间房 · {{ order.guests }} 位入住</p></div><span class="status-pill" :class="`status-${order.status.toLowerCase()}`">{{ statusLabel(order.status) }}</span></div><div class="order-card-foot"><div><strong>¥{{ Number(order.total).toLocaleString() }}</strong><span>{{ paymentLabel(order.paymentStatus) }}</span></div><div class="order-actions"><button class="secondary-button" type="button" @click="openOrderDetail(order.orderNo)">查看详情</button><button v-if="order.status === 'PENDING_PAYMENT'" class="primary-button" type="button" :disabled="paymentBusy" @click="startPayment(order)">去支付</button><button v-if="['PENDING_PAYMENT','CONFIRMED'].includes(order.status)" class="danger-button" type="button" @click="cancelOrder(order)">取消订单</button><button v-if="order.status === 'COMPLETED' && !reviewedOrders.has(order.orderNo)" class="secondary-button" type="button" @click="openReview(order)">去评价</button></div></div></article></div>
+          <div v-else class="orders-page-list"><article v-for="order in orders" :key="order.orderNo" class="order-card"><div class="order-card-head"><div><p class="eyebrow">ORDER {{ order.orderNo }}</p><h2>{{ order.checkIn }} → {{ order.checkOut }}</h2><p>{{ order.contactName }} · {{ order.roomCount }} 间房<template v-if="Number.isInteger(order.guests)"> · {{ order.guests }} 位入住</template></p></div><span class="status-pill" :class="`status-${order.status.toLowerCase()}`">{{ statusLabel(order.status) }}</span></div><div class="order-card-foot"><div><strong>¥{{ Number(order.total).toLocaleString() }}</strong><span>{{ paymentLabel(order.paymentStatus) }}</span></div><div class="order-actions"><button class="secondary-button" type="button" @click="openOrderDetail(order.orderNo)">查看详情</button><button v-if="order.status === 'PENDING_PAYMENT'" class="primary-button" type="button" :disabled="paymentBusy" @click="startPayment(order)">去支付</button><button v-if="['PENDING_PAYMENT','CONFIRMED'].includes(order.status)" class="danger-button" type="button" @click="cancelOrder(order)">取消订单</button><button v-if="order.status === 'COMPLETED' && !reviewedOrders.has(order.orderNo)" class="secondary-button" type="button" @click="openReview(order)">去评价</button></div></div></article></div>
           <div v-if="cancelResult" class="result-banner success-result"><strong>订单已取消</strong><span>{{ cancelResult.refundAmount && Number(cancelResult.refundAmount) > 0 ? `已记录模拟退款 ¥${Number(cancelResult.refundAmount).toLocaleString()}` : '本订单未产生退款' }}</span></div>
         </template>
 
@@ -561,7 +731,7 @@ onMounted(() => { loadRooms(); if (authToken.value) loadNotifications() })
 
         <template v-else-if="page === 'order-detail'">
           <div v-if="pageBusy" class="loading-state" role="status">正在加载订单详情…</div>
-          <div v-else-if="orderDetail" class="detail-layout"><div class="detail-main"><div v-if="cancelResult" class="result-banner success-result"><strong>订单已取消</strong><span>{{ cancelResult.refundAmount && Number(cancelResult.refundAmount) > 0 ? `已记录模拟退款 ¥${Number(cancelResult.refundAmount).toLocaleString()}` : '本订单未产生退款' }}</span></div><div class="detail-card"><div class="detail-card-head"><div><p class="eyebrow">ORDER {{ orderDetail.orderNo }}</p><h2>{{ statusLabel(orderDetail.status) }}</h2></div><span class="status-pill" :class="`status-${orderDetail.status.toLowerCase()}`">{{ paymentLabel(orderDetail.paymentStatus) }}</span></div><dl class="detail-grid"><div><dt>入住日期</dt><dd>{{ orderDetail.checkIn }}</dd></div><div><dt>离店日期</dt><dd>{{ orderDetail.checkOut }}</dd></div><div><dt>联系人</dt><dd>{{ orderDetail.contactName }}</dd></div><div><dt>联系电话</dt><dd>{{ orderDetail.contactPhone }}</dd></div><div><dt>入住人数</dt><dd>{{ orderDetail.guests }} 位</dd></div><div><dt>订单金额</dt><dd>¥{{ Number(orderDetail.total).toLocaleString() }}</dd></div></dl></div><div class="detail-card"><h3>房型明细</h3><ul class="detail-list"><li v-for="item in orderDetail.items" :key="item.id"><span>{{ item.roomTypeName }} × {{ item.quantity }}</span><span>¥{{ Number(item.unitPrice).toLocaleString() }} × {{ item.nights }} 晚</span></li></ul></div><div v-if="orderDetail.rooms?.length" class="detail-card"><h3>入住安排</h3><ul class="detail-list"><li v-for="room in orderDetail.rooms" :key="room.reservationRoomId"><span>房间 {{ room.roomNo }}</span><span>{{ room.status }}</span></li></ul></div><div v-if="orderDetail.guests?.length" class="detail-card"><h3>入住人</h3><ul class="detail-list"><li v-for="guest in orderDetail.guests" :key="guest.id"><span>{{ guest.name }}</span><span>{{ guest.idNoMasked }}</span></li></ul></div><div v-if="orderDetail.charges?.length" class="detail-card"><h3>附加费用</h3><ul class="detail-list"><li v-for="charge in orderDetail.charges" :key="charge.id"><span>{{ charge.type }} · {{ charge.description || "—" }}</span><span>¥{{ Number(charge.amount).toLocaleString() }}</span></li></ul></div><div v-if="orderDetail.payments?.length" class="detail-card"><h3>支付记录</h3><ul class="detail-list"><li v-for="payment in orderDetail.payments" :key="payment.paymentNo"><span>{{ payment.paymentNo }} · {{ payment.method }}</span><span>{{ payment.status }} · ¥{{ Number(payment.amount).toLocaleString() }}</span></li></ul></div></div><aside class="detail-aside"><button class="secondary-button full-width" type="button" @click="openPage('orders')">← 返回订单</button><button v-if="orderDetail.status === 'PENDING_PAYMENT'" class="primary-button full-width" type="button" @click="startPayment(orderDetail)">去支付</button><button v-if="['PENDING_PAYMENT','CONFIRMED'].includes(orderDetail.status)" class="danger-button full-width" type="button" @click="cancelOrder(orderDetail)">取消订单</button><button v-if="orderDetail.status === 'COMPLETED' && !reviewedOrders.has(orderDetail.orderNo)" class="secondary-button full-width" type="button" @click="openReview(orderDetail)">评价本次入住</button></aside></div>
+          <div v-else-if="orderDetail" class="detail-layout"><div class="detail-main"><div v-if="cancelResult" class="result-banner success-result"><strong>订单已取消</strong><span>{{ cancelResult.refundAmount && Number(cancelResult.refundAmount) > 0 ? `已记录模拟退款 ¥${Number(cancelResult.refundAmount).toLocaleString()}` : '本订单未产生退款' }}</span></div><div class="detail-card"><div class="detail-card-head"><div><p class="eyebrow">ORDER {{ orderDetail.orderNo }}</p><h2>{{ statusLabel(orderDetail.status) }}</h2></div><span class="status-pill" :class="`status-${orderDetail.status.toLowerCase()}`">{{ paymentLabel(orderDetail.paymentStatus) }}</span></div><dl class="detail-grid"><div><dt>入住日期</dt><dd>{{ orderDetail.checkIn }}</dd></div><div><dt>离店日期</dt><dd>{{ orderDetail.checkOut }}</dd></div><div><dt>联系人</dt><dd>{{ orderDetail.contactName }}</dd></div><div><dt>联系电话</dt><dd>{{ orderDetail.contactPhone }}</dd></div><div v-if="Number.isInteger(orderDetail.guests)"><dt>入住人数</dt><dd>{{ orderDetail.guests }} 位</dd></div><div><dt>订单金额</dt><dd>¥{{ Number(orderDetail.total).toLocaleString() }}</dd></div></dl></div><div class="detail-card"><h3>房型明细</h3><ul class="detail-list"><li v-for="item in orderDetail.items" :key="item.id"><span>{{ item.roomTypeName }} × {{ item.quantity }}</span><span>¥{{ Number(item.unitPrice).toLocaleString() }} × {{ item.nights }} 晚</span></li></ul></div><div v-if="orderDetail.rooms?.length" class="detail-card"><h3>入住安排</h3><ul class="detail-list"><li v-for="room in orderDetail.rooms" :key="room.reservationRoomId"><span>房间 {{ room.roomNo }}</span><span>{{ room.status }}</span></li></ul></div><div v-if="orderDetail.guests?.length" class="detail-card"><h3>入住人</h3><ul class="detail-list"><li v-for="guest in orderDetail.guests" :key="guest.id"><span>{{ guest.name }}</span><span>{{ guest.idNoMasked }}</span></li></ul></div><div v-if="orderDetail.charges?.length" class="detail-card"><h3>附加费用</h3><ul class="detail-list"><li v-for="charge in orderDetail.charges" :key="charge.id"><span>{{ charge.type }} · {{ charge.description || "—" }}</span><span>¥{{ Number(charge.amount).toLocaleString() }}</span></li></ul></div><div v-if="orderDetail.payments?.length" class="detail-card"><h3>支付记录</h3><ul class="detail-list"><li v-for="payment in orderDetail.payments" :key="payment.paymentNo"><span>{{ payment.paymentNo }} · {{ payment.method }}</span><span>{{ payment.status }} · ¥{{ Number(payment.amount).toLocaleString() }}</span></li></ul></div></div><aside class="detail-aside"><button class="secondary-button full-width" type="button" @click="openPage('orders')">← 返回订单</button><button v-if="orderDetail.status === 'PENDING_PAYMENT'" class="primary-button full-width" type="button" @click="startPayment(orderDetail)">去支付</button><button v-if="['PENDING_PAYMENT','CONFIRMED'].includes(orderDetail.status)" class="danger-button full-width" type="button" @click="cancelOrder(orderDetail)">取消订单</button><button v-if="orderDetail.status === 'COMPLETED' && !reviewedOrders.has(orderDetail.orderNo)" class="secondary-button full-width" type="button" @click="openReview(orderDetail)">评价本次入住</button></aside></div>
         </template>
 
         <template v-else-if="page === 'payment'">
@@ -584,10 +754,46 @@ onMounted(() => { loadRooms(); if (authToken.value) loadNotifications() })
       </section>
     </main>
 
-    <footer v-if="page === 'home'" class="footer"><div class="footer-brand"><span class="brand-mark">栖</span><p>把日子住进风景里。<br /><small>MADE FOR SLOW DAYS.</small></p></div><div class="footer-links"><div><strong>探索</strong><button type="button" @click="page = 'home'; scrollTop()">精选房型</button><a href="#story">关于栖野</a><a href="#journal">山野手记</a></div><div><strong>联系</strong><span>浙江省湖州市德清县</span><span>hello@qiye-stay.com</span><span>+86 572 806 8899</span></div></div><div class="footer-bottom"><span>© 2026 QIYE HOMESTAY</span><span>隐私政策 · 预订须知</span></div></footer>
+    <footer class="footer">
+      <div class="page-width footer-inner">
+        <button class="brand" type="button" aria-label="返回栖野首页" @click="navigateHome()">
+          <span class="brand-mark"><Trees :size="22" aria-hidden="true" /></span>
+          <span class="brand-wordmark"><strong>栖野民宿</strong><small>QIYE HOMESTAY</small></span>
+        </button>
+        <div class="footer-links">
+          <button type="button" @click="navigateHome('rooms')">探索房型</button>
+          <button type="button" @click="navigateHome('story')">关于栖野</button>
+          <a href="tel:+865728068899">+86 572 806 8899</a>
+        </div>
+      </div>
+    </footer>
 
     <dialog ref="authDialog" class="modal" aria-labelledby="auth-title"><div class="modal-card"><button class="modal-close" type="button" aria-label="关闭" @click="closeDialog(authDialog)">×</button><p class="eyebrow">QIYE ACCOUNT</p><h2 id="auth-title">{{ authMode === 'login' ? '欢迎回来' : '加入栖野' }}</h2><p class="modal-intro">{{ authMode === 'login' ? '登录后即可预订房型并查看订单。' : '注册一个账号，保存你的山野旅程。' }}</p><form class="modal-form" @submit.prevent="submitAuth"><label for="auth-username">账号<input id="auth-username" v-model="authForm.username" autocomplete="username" required /></label><label v-if="authMode === 'register'" for="auth-display-name">姓名<input id="auth-display-name" v-model="authForm.displayName" autocomplete="name" required /></label><label v-if="authMode === 'register'" for="auth-phone">手机号<input id="auth-phone" v-model="authForm.phone" type="tel" inputmode="tel" autocomplete="tel" required /></label><label for="auth-password">密码<input id="auth-password" v-model="authForm.password" type="password" :autocomplete="authMode === 'login' ? 'current-password' : 'new-password'" minlength="8" required /></label><p v-if="authError" class="form-error" role="alert">{{ authError }}</p><button class="modal-submit" type="submit" :disabled="authBusy">{{ authBusy ? '处理中…' : authMode === 'login' ? '登录' : '注册' }} <span>→</span></button></form><button class="modal-switch" type="button" @click="authMode = authMode === 'login' ? 'register' : 'login'; authError = ''">{{ authMode === 'login' ? '还没有账号？立即注册' : '已有账号？返回登录' }}</button></div></dialog>
-    <dialog ref="bookingDialog" class="modal" aria-labelledby="booking-title"><div class="modal-card"><button class="modal-close" type="button" aria-label="关闭" @click="closeDialog(bookingDialog)">×</button><p class="eyebrow">YOUR STAY</p><h2 id="booking-title">确认预订</h2><p class="modal-intro">{{ selectedRoom?.name }} · {{ checkIn }} 至 {{ checkOut }}</p><form class="modal-form" @submit.prevent="submitBooking"><label for="contact-name">联系人姓名<input id="contact-name" v-model="bookingForm.contactName" autocomplete="name" required /></label><label for="contact-phone">联系电话<input id="contact-phone" v-model="bookingForm.contactPhone" type="tel" inputmode="tel" autocomplete="tel" required /></label><label for="booking-quantity">房间数量<input id="booking-quantity" v-model.number="bookingQuantity" type="number" min="1" :max="selectedRoom?.availableCount || 1" required /></label><label v-if="guestsList.length" for="booking-guests">入住人资料<select id="booking-guests" v-model="bookingGuestIds" multiple size="3"><option v-for="guest in guestsList" :key="guest.id" :value="guest.id">{{ guest.name }} · {{ guest.idNoMasked }}</option></select><small>可多选常用入住人，订单会保存当时的资料快照。</small></label><div class="booking-summary"><span>{{ selectedRoom?.price?.toLocaleString() }} × {{ bookingQuantity }} 间 × {{ Math.max(1, Math.round((new Date(checkOut) - new Date(checkIn)) / 86400000)) }} 晚</span><strong>创建订单后进入支付</strong></div><p v-if="bookingError" class="form-error" role="alert">{{ bookingError }}</p><button class="modal-submit" type="submit" :disabled="bookingBusy">{{ bookingBusy ? '正在创建订单…' : '进入支付' }} <span>→</span></button></form></div></dialog>
+    <dialog ref="bookingDialog" class="modal" aria-labelledby="booking-title">
+      <div class="modal-card">
+        <button class="modal-close" type="button" aria-label="关闭" @click="closeDialog(bookingDialog)"><X :size="20" aria-hidden="true" /></button>
+        <h2 id="booking-title">确认预订</h2>
+        <p class="modal-intro">{{ selectedRoom?.name }} · {{ appliedStay?.checkIn }} 至 {{ appliedStay?.checkOut }} · {{ appliedStay?.guests }} 位</p>
+        <form class="modal-form" @submit.prevent="submitBooking">
+          <label for="contact-name">联系人姓名<input id="contact-name" v-model="bookingForm.contactName" autocomplete="name" required /></label>
+          <label for="contact-phone">联系电话<input id="contact-phone" v-model="bookingForm.contactPhone" type="tel" inputmode="tel" autocomplete="tel" required /></label>
+          <label for="booking-quantity">房间数量<input id="booking-quantity" v-model.number="bookingQuantity" type="number" min="1" :max="selectedRoom?.availableCount || 1" required /></label>
+          <label v-if="guestsList.length" for="booking-guests">
+            入住人资料
+            <select id="booking-guests" v-model="bookingGuestIds" multiple size="3">
+              <option v-for="guest in guestsList" :key="guest.id" :value="guest.id">{{ guest.name }} · {{ guest.idNoMasked }}</option>
+            </select>
+            <small>可多选常用入住人，订单会保存当时的资料快照。</small>
+          </label>
+          <div v-if="selectedRoom" class="booking-summary">
+            <span>¥{{ formatPrice(selectedRoom.price) }} × {{ bookingQuantity }} 间 × {{ stayNights }} 晚</span>
+            <strong>房费 ¥{{ formatPrice(selectedRoom.price * bookingQuantity * stayNights) }}</strong>
+          </div>
+          <p v-if="bookingError" class="form-error" role="alert">{{ bookingError }}</p>
+          <button class="modal-submit" type="submit" :disabled="bookingBusy">{{ bookingBusy ? '正在创建订单…' : '进入支付' }} <ArrowRight :size="17" aria-hidden="true" /></button>
+        </form>
+      </div>
+    </dialog>
     <Transition name="toast"><div v-if="toast" class="toast" role="status" aria-live="polite">{{ toast }}</div></Transition>
   </div>
 </template>
