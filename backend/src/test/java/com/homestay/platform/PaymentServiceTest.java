@@ -134,7 +134,7 @@ class PaymentServiceTest {
     StringRedisTemplate redis = mock(StringRedisTemplate.class);
     when(jdbc.queryForList(contains("SELECT id, order_no"), eq("QY-5"), eq(7L))).thenReturn(List.of(
         Map.of("id", 13L, "order_no", "QY-5", "total_amount", new BigDecimal("300.00"),
-            "check_in", Date.valueOf(java.time.LocalDate.now(java.time.ZoneOffset.UTC).plusDays(1)),
+            "check_in", Date.valueOf("2027-01-02"), "check_in_time_snapshot", java.sql.Time.valueOf("14:00:00"),
             "status", "CONFIRMED", "payment_status", "PAID")));
     when(jdbc.queryForObject(contains("SUM(amount)"), eq(BigDecimal.class), eq(13L)))
         .thenReturn(new BigDecimal("300.00"));
@@ -143,7 +143,8 @@ class PaymentServiceTest {
     when(jdbc.queryForList(contains("status='PENDING'"), eq(13L))).thenReturn(List.of());
     when(jdbc.queryForList(contains("SELECT room_id"), eq("QY-5"))).thenReturn(List.of());
 
-    Map<String, Object> response = new PaymentService(jdbc, redis).cancelReservation("QY-5", 7L);
+    java.time.Clock clock = java.time.Clock.fixed(java.time.Instant.parse("2027-01-01T14:01:00Z"), java.time.ZoneOffset.UTC);
+    Map<String, Object> response = new PaymentService(jdbc, redis, null, null, clock).cancelReservation("QY-5", 7L);
     Map<?, ?> data = (Map<?, ?>) response.get("data");
 
     assertEquals(new BigDecimal("100.00"), data.get("cancellationFee"));

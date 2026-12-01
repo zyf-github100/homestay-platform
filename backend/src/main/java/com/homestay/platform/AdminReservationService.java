@@ -95,6 +95,7 @@ public class AdminReservationService {
         jdbc.update("INSERT INTO reservation_item(reservation_id,room_type_id,quantity,unit_price,nights,room_type_name_snapshot,bed_type_snapshot,cancellation_policy_snapshot) VALUES(?,?,?,?,?,?,?,?)",
             reservationId, item.roomTypeId(), item.quantity(), snapshot.get("price"), nights, snapshot.get("name"), snapshot.get("bedType"), "STANDARD_24H");
       }
+      FrontDeskService.snapshotTerms(jdbc, reservationId);
       audit.record(operatorId, "RESERVATION_CREATE_MANUAL", "RESERVATION", orderNo, "SUCCESS", "前台创建人工订单");
       return Map.of("code", "0", "message", "人工订单创建成功", "data",
           Map.of("orderNo", orderNo, "total", total, "status", "PENDING_PAYMENT", "source", "MANUAL"));

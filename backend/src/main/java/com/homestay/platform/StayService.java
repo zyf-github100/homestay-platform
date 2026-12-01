@@ -27,6 +27,7 @@ public class StayService {
   private final P0OperationsService p0;
   private final NotificationService notifications;
   private final Clock clock;
+  private final FrontDeskService frontDesk;
 
   public StayService(JdbcTemplate jdbc) {
     this(jdbc, null, null, null, null, Clock.systemUTC());
@@ -48,15 +49,21 @@ public class StayService {
     this(jdbc, audit, redis, p0, notifications, Clock.systemUTC());
   }
 
-  @Autowired
   public StayService(JdbcTemplate jdbc, AuditService audit, StringRedisTemplate redis, P0OperationsService p0,
       NotificationService notifications, Clock clock) {
+    this(jdbc, audit, redis, p0, notifications, clock, null);
+  }
+
+  @Autowired
+  public StayService(JdbcTemplate jdbc, AuditService audit, StringRedisTemplate redis, P0OperationsService p0,
+      NotificationService notifications, Clock clock, FrontDeskService frontDesk) {
     this.jdbc = jdbc;
     this.audit = audit;
     this.redis = redis;
     this.p0 = p0;
     this.notifications = notifications;
     this.clock = clock == null ? Clock.systemUTC() : clock;
+    this.frontDesk = frontDesk;
   }
 
   @Transactional
@@ -99,6 +106,11 @@ public class StayService {
       assigned.add(roomId);
     }
     if (required.values().stream().anyMatch(value -> value != 0)) throw badRequest("订单房型数量与分配结果不一致");
+    jdbc.update("DELETE FROM inventory_lock WHERE order_no=?", orderNo);
+    for (Long roomId : assigned.stream().sorted().toList()) {
+      StayDateService.reserveNights(jdbc, orderNo, roomId, dateValue(reservation.get("check_in")),
+          dateValue(reservation.get("check_out")), false);
+    }
     event(reservation, "ROOM_ASSIGN", String.valueOf(reservation.get("status")), String.valueOf(reservation.get("status")), "分配房间", operatorId);
     recordAudit(operatorId, "ROOM_ASSIGN", "RESERVATION", orderNo, "SUCCESS", "分配房间");
     return Map.of("code", "0", "message", "分房成功", "data", Map.of("orderNo", orderNo, "roomIds", assigned, "status", "ASSIGNED"));
@@ -119,6 +131,10 @@ public class StayService {
         reservation.get("id"));
     List<Map<String, Object>> selected = selectRooms(assigned, reservationRoomIds);
     if (selected.isEmpty()) throw conflict("没有可办理入住的已分配房间");
+    if (frontDesk != null) {
+      frontDesk.requireCheckInReady(reservation.get("id"));
+      frontDesk.requireDeposit(reservation.get("id"), (BigDecimal) reservation.get("deposit_required"));
+    }
     for (Map<String, Object> room : selected) {
       jdbc.update("UPDATE reservation_room SET status='CHECKED_IN', check_in_at=NOW(), check_in_by=? WHERE id=?",
           operatorId, room.get("id"));
@@ -128,12 +144,14 @@ public class StayService {
     String previousStatus = String.valueOf(reservation.get("status"));
     String nextStatus = previousStatus;
     if (!"PARTIALLY_CHECKED_OUT".equals(previousStatus)) {
-      nextStatus = checkedIn >= number(reservation.get("room_count")) ? "CHECKED_IN" : "PARTIALLY_CHECKED_IN";
+      Integer waiting = jdbc.queryForObject("SELECT COUNT(*) FROM reservation_room WHERE reservation_id=? AND status='ASSIGNED'",
+          Integer.class, reservation.get("id"));
+      nextStatus = waiting == null || waiting == 0 ? "CHECKED_IN" : "PARTIALLY_CHECKED_IN";
     }
     jdbc.update("UPDATE reservation SET status=? WHERE id=?", nextStatus, reservation.get("id"));
     event(reservation, "CHECK_IN", previousStatus, nextStatus, "办理入住", operatorId);
     recordAudit(operatorId, "CHECK_IN", "RESERVATION", orderNo, "SUCCESS", "办理入住");
-    if (notifications != null) notifications.create(longValue(reservation.get("user_id")), "CHECK_IN", "入住已办理",
+    if (notifications != null && reservation.get("user_id") != null) notifications.create(longValue(reservation.get("user_id")), "CHECK_IN", "入住已办理",
         "订单 " + orderNo + " 已为 " + selected.size() + " 间房办理入住。", orderNo);
     return Map.of("code", "0", "message", "入住办理成功", "data", Map.of("orderNo", orderNo, "status", nextStatus, "checkedInRoomCount", checkedIn));
   }
@@ -145,27 +163,23 @@ public class StayService {
     requireStatus(reservation, "CHECKED_IN", "PARTIALLY_CHECKED_IN", "PARTIALLY_CHECKED_OUT");
     if (reason == null || reason.isBlank()) throw badRequest("换房原因不能为空");
     Map<String, Object> current = jdbc.queryForMap(
-        "SELECT rr.id, rr.reservation_item_id, rr.room_id, rr.status, r.room_type_id FROM reservation_room rr JOIN room r ON r.id=rr.room_id WHERE rr.id=? AND rr.reservation_id=? FOR UPDATE",
+        "SELECT rr.id, rr.reservation_item_id, rr.room_id, rr.status, rr.released_from, r.room_type_id FROM reservation_room rr JOIN room r ON r.id=rr.room_id WHERE rr.id=? AND rr.reservation_id=? FOR UPDATE",
         reservationRoomId, reservation.get("id"));
     if (!"CHECKED_IN".equals(String.valueOf(current.get("status")))) throw conflict("只有入住中的房间可以换房");
+    if (current.get("released_from") != null) throw conflict("已办理提前离店结算的房间不能换房");
     Map<String, Object> replacement = roomForUpdate(newRoomId);
     if (!longValue(current.get("room_type_id")).equals(longValue(replacement.get("room_type_id")))) throw badRequest("换房必须保持相同房型");
     if (!"AVAILABLE".equals(String.valueOf(replacement.get("status")))) throw conflict("新房间当前不可用");
-    Integer conflicts = jdbc.queryForObject(
-        "SELECT COUNT(*) FROM inventory_lock WHERE room_id=? AND order_no<>? AND stay_date>=? AND stay_date<?",
-        Integer.class, newRoomId, orderNo, reservation.get("check_in"), reservation.get("check_out"));
-    if (conflicts != null && conflicts > 0) throw conflict("新房间在剩余日期内已被占用");
-
-    List<Map<String, Object>> oldLocks = jdbc.queryForList(
-        "SELECT stay_date FROM inventory_lock WHERE order_no=? AND room_id=?",
-        orderNo, current.get("room_id"));
-    jdbc.update("DELETE FROM inventory_lock WHERE order_no=? AND room_id=?", orderNo, current.get("room_id"));
-    for (Map<String, Object> lock : oldLocks) {
-      jdbc.update("INSERT INTO inventory_lock(room_id,stay_date,order_no,expires_at) VALUES(?,?,?,NULL)",
-          newRoomId, lock.get("stay_date"), orderNo);
-    }
+    LocalDate today = LocalDate.now(clock);
+    LocalDate start = dateValue(reservation.get("check_in"));
+    LocalDate end = dateValue(reservation.get("check_out"));
+    LocalDate moveFrom = today.isAfter(start) ? today : start;
+    if (!moveFrom.isBefore(end)) throw conflict("原订单住期已结束");
+    StayDateService.reserveNights(jdbc, orderNo, newRoomId, moveFrom, end, false);
+    jdbc.update("DELETE FROM inventory_lock WHERE order_no=? AND room_id=? AND stay_date>=?", orderNo, current.get("room_id"), moveFrom);
     jdbc.update("UPDATE reservation_room SET status='CHANGED', check_out_at=NOW(), check_out_by=? WHERE id=?", operatorId, reservationRoomId);
     jdbc.update("UPDATE room SET status='DIRTY' WHERE id=?", current.get("room_id"));
+    if (p0 != null) p0.openTask(longValue(current.get("room_id")), longValue(reservation.get("id")), "HOUSEKEEPING", "换房后待清洁", operatorId);
     jdbc.update("UPDATE room SET status='OCCUPIED' WHERE id=?", newRoomId);
     jdbc.update("INSERT INTO reservation_room(reservation_id,reservation_item_id,room_id,status,assigned_at,assigned_by,check_in_at,check_in_by) VALUES(?,?,?,'CHECKED_IN',NOW(),?,NOW(),?)",
         reservation.get("id"), current.get("reservation_item_id"), newRoomId, operatorId, operatorId);
@@ -229,7 +243,9 @@ public class StayService {
         "SELECT id, room_id FROM reservation_room WHERE reservation_id=? AND status='CHECKED_IN' FOR UPDATE",
         reservation.get("id"));
     List<Map<String, Object>> selected = selectRooms(checkedIn, reservationRoomIds);
-    if (selected.isEmpty()) throw conflict("没有可退房的入住记录");
+    boolean settleOnly = selected.isEmpty() && (reservationRoomIds == null || reservationRoomIds.isEmpty())
+        && "PARTIALLY_CHECKED_OUT".equals(reservation.get("status"));
+    if (selected.isEmpty() && !settleOnly) throw conflict("没有可退房的入住记录");
     BigDecimal outstanding = totalDue(reservation).subtract(collectedAmount(reservation));
     if (outstanding.signum() > 0) throw conflict("尚有未结清费用，请先完成收款");
     for (Map<String, Object> room : selected) {
@@ -239,11 +255,18 @@ public class StayService {
       if (p0 != null) p0.openTask(longValue(room.get("room_id")), longValue(reservation.get("id")), "HOUSEKEEPING", "退房后待清洁", operatorId);
     }
     int checkedOut = jdbc.queryForObject("SELECT COUNT(*) FROM reservation_room WHERE reservation_id=? AND status='CHECKED_OUT'", Integer.class, reservation.get("id"));
-    String nextStatus = checkedOut >= number(reservation.get("room_count")) ? "COMPLETED" : "PARTIALLY_CHECKED_OUT";
+    Integer noShows = jdbc.queryForObject("SELECT COUNT(*) FROM reservation_room WHERE reservation_id=? AND status='NO_SHOW'",
+        Integer.class, reservation.get("id"));
+    String nextStatus = checkedOut + (noShows == null ? 0 : noShows) >= number(reservation.get("room_count")) ? "COMPLETED" : "PARTIALLY_CHECKED_OUT";
+    if (settleOnly && !"COMPLETED".equals(nextStatus)) throw conflict("仍有房间尚未办理离店或未到店");
+    if ("COMPLETED".equals(nextStatus) && frontDesk != null && frontDesk.balance(reservation.get("id")).signum() > 0) {
+      throw conflict("请先办理押金退还");
+    }
+    if ("COMPLETED".equals(nextStatus) && outstanding.signum() < 0) throw conflict("请先登记多收房费退款");
     jdbc.update("UPDATE reservation SET status=? WHERE id=?", nextStatus, reservation.get("id"));
     event(reservation, "CHECK_OUT", String.valueOf(reservation.get("status")), nextStatus, "办理退房", operatorId);
     recordAudit(operatorId, "CHECK_OUT", "RESERVATION", orderNo, "SUCCESS", "办理退房");
-    if (notifications != null) {
+    if (notifications != null && reservation.get("user_id") != null) {
       boolean completed = "COMPLETED".equals(nextStatus);
       notifications.create(longValue(reservation.get("user_id")), "CHECK_OUT", completed ? "退房已完成" : "部分房间已退房",
           completed ? "订单 " + orderNo + " 已完成退房结算，感谢入住。"
@@ -254,7 +277,7 @@ public class StayService {
 
   private Map<String, Object> reservationForUpdate(String orderNo) {
     List<Map<String, Object>> rows = jdbc.queryForList(
-        "SELECT id, order_no, user_id, check_in, check_out, room_count, total_amount, status, payment_status FROM reservation WHERE order_no=? FOR UPDATE",
+        "SELECT id, order_no, user_id, check_in, check_out, room_count, total_amount, status, payment_status, deposit_required FROM reservation WHERE order_no=? FOR UPDATE",
         orderNo);
     if (rows.isEmpty()) throw notFound("订单不存在");
     return rows.getFirst();

@@ -83,6 +83,7 @@ public class ReservationController {
         jdbc.update("INSERT INTO reservation_item(reservation_id,room_type_id,quantity,unit_price,nights,room_type_name_snapshot,bed_type_snapshot,cancellation_policy_snapshot) VALUES(?,?,?,?,?,?,?,?)",
             reservationId, item.roomTypeId(), item.quantity(), unit, nights, snapshot.get("name"), snapshot.get("bedType"), "STANDARD_24H");
       }
+      FrontDeskService.snapshotTerms(jdbc, reservationId);
       saveGuestSnapshots(user.id(), reservationId, body.guestIds(), body.guests());
       if (idempotencyKey != null) redis.opsForValue().set("homestay:idempotency:reservation:" + idempotencyKey, orderNo, java.time.Duration.ofHours(24));
       if (audit != null) audit.record(user.id(), "RESERVATION_CREATE", "RESERVATION", orderNo, "SUCCESS", "创建订单");

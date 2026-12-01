@@ -98,6 +98,8 @@ public class InventoryController {
         item.put("roomTypeId", room.get("roomTypeId"));
         item.put("roomTypeName", room.get("roomTypeName"));
         item.put("category", category);
+        Map<String, Object> override = overrides.get(key(roomId, current));
+        if (override != null) item.put("blockReason", override.get("reason"));
         item.put("sourceStatus", room.get("sourceStatus"));
         Map<String, Object> lock = locks.get(key(roomId, current));
         if (lock != null) item.put("orderNo", lock.get("orderNo"));

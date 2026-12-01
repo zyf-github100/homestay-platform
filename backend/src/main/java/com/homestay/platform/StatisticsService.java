@@ -33,21 +33,17 @@ public class StatisticsService {
   public Map<String, Object> overview(String from, String to) {
     DateRange range = range(from, to);
     LocalDate today = LocalDate.now(clock);
-    Integer todayCheckIns = jdbc.queryForObject("SELECT COUNT(*) FROM reservation WHERE check_in=? AND status NOT IN ('CANCELLED','PENDING_PAYMENT')", Integer.class, today);
-    Integer todayCheckInRooms = jdbc.queryForObject("SELECT COALESCE(SUM(room_count),0) FROM reservation WHERE check_in=? AND status NOT IN ('CANCELLED','PENDING_PAYMENT')", Integer.class, today);
-    Integer todayCheckOuts = jdbc.queryForObject("SELECT COUNT(*) FROM reservation WHERE check_out=? AND status NOT IN ('CANCELLED','PENDING_PAYMENT')", Integer.class, today);
-    Integer todayCheckOutRooms = jdbc.queryForObject("SELECT COALESCE(SUM(room_count),0) FROM reservation WHERE check_out=? AND status NOT IN ('CANCELLED','PENDING_PAYMENT')", Integer.class, today);
+    Integer todayCheckIns = jdbc.queryForObject("SELECT COUNT(DISTINCT reservation_id) FROM reservation_room WHERE DATE(check_in_at)=?", Integer.class, today);
+    Integer todayCheckInRooms = jdbc.queryForObject("SELECT COUNT(*) FROM reservation_room WHERE DATE(check_in_at)=? AND status<>'CHANGED'", Integer.class, today);
+    Integer todayCheckOuts = jdbc.queryForObject("SELECT COUNT(DISTINCT reservation_id) FROM reservation_room WHERE DATE(check_out_at)=? AND status='CHECKED_OUT'", Integer.class, today);
+    Integer todayCheckOutRooms = jdbc.queryForObject("SELECT COUNT(*) FROM reservation_room WHERE DATE(check_out_at)=? AND status='CHECKED_OUT'", Integer.class, today);
     Integer stayingOrders = jdbc.queryForObject("SELECT COUNT(DISTINCT reservation_id) FROM reservation_room WHERE status='CHECKED_IN'", Integer.class);
     Integer stayingRooms = jdbc.queryForObject("SELECT COUNT(*) FROM reservation_room WHERE status='CHECKED_IN'", Integer.class);
     Integer orderCount = jdbc.queryForObject("SELECT COUNT(*) FROM reservation WHERE DATE(created_at) BETWEEN ? AND ?", Integer.class, range.from, range.to);
     BigDecimal grossRevenue = jdbc.queryForObject("SELECT COALESCE(SUM(amount),0) FROM payment WHERE status IN ('SUCCESS','REFUNDED') AND DATE(paid_at) BETWEEN ? AND ?", BigDecimal.class, range.from, range.to);
     BigDecimal refunds = jdbc.queryForObject("SELECT COALESCE(SUM(amount),0) FROM payment_adjustment WHERE type IN ('REFUND','REVERSAL') AND DATE(created_at) BETWEEN ? AND ?", BigDecimal.class, range.from, range.to);
     BigDecimal discounts = jdbc.queryForObject("SELECT COALESCE(SUM(amount),0) FROM payment_adjustment WHERE type='DISCOUNT' AND DATE(created_at) BETWEEN ? AND ?", BigDecimal.class, range.from, range.to);
-    BigDecimal revenue = money(grossRevenue).subtract(money(refunds)).subtract(money(discounts)).max(BigDecimal.ZERO);
-    BigDecimal bookedRevenue = jdbc.queryForObject(
-        "SELECT COALESCE(SUM(total_amount * DATEDIFF(LEAST(check_out, ?), GREATEST(check_in, ?)) / NULLIF(DATEDIFF(check_out, check_in), 0)),0) "
-            + "FROM reservation WHERE status NOT IN ('CANCELLED','PENDING_PAYMENT') AND check_in < ? AND check_out > ?",
-        BigDecimal.class, range.to.plusDays(1), range.from, range.to.plusDays(1), range.from);
+    BigDecimal revenue = money(grossRevenue).subtract(money(refunds));
     BigDecimal outstandingAmount = jdbc.queryForObject(
         "SELECT COALESCE(SUM(GREATEST(r.total_amount "
             + "+ COALESCE((SELECT SUM(fc.amount) FROM folio_charge fc WHERE fc.reservation_id=r.id AND fc.status='ACTIVE'),0) "
@@ -57,14 +53,12 @@ public class StatisticsService {
             + "FROM reservation r WHERE r.status IN ('CONFIRMED','CHECKED_IN','PARTIALLY_CHECKED_IN','PARTIALLY_CHECKED_OUT')",
         BigDecimal.class);
     Integer cancelledOrders = jdbc.queryForObject("SELECT COUNT(*) FROM reservation WHERE status='CANCELLED' AND DATE(updated_at) BETWEEN ? AND ?", Integer.class, range.from, range.to);
-    Integer roomCount = jdbc.queryForObject("SELECT COUNT(*) FROM room WHERE status NOT IN ('MAINTENANCE','DISABLED','DIRTY')", Integer.class);
-    Integer roomNights = jdbc.queryForObject("SELECT COALESCE(SUM(room_count * DATEDIFF(LEAST(check_out, ?), GREATEST(check_in, ?))),0) FROM reservation WHERE status NOT IN ('CANCELLED','PENDING_PAYMENT') AND check_in < ? AND check_out > ?", Integer.class,
-        range.to.plusDays(1), range.from, range.to.plusDays(1), range.from);
     Integer pendingOrders = jdbc.queryForObject("SELECT COUNT(*) FROM reservation WHERE status='PENDING_PAYMENT'", Integer.class);
-    long days = range.from.until(range.to.plusDays(1)).getDays();
-    BigDecimal capacity = BigDecimal.valueOf(Math.max(0, roomCount == null ? 0 : roomCount) * Math.max(1, days));
-    BigDecimal occupancy = capacity.signum() == 0 ? BigDecimal.ZERO : BigDecimal.valueOf(roomNights == null ? 0 : roomNights).multiply(BigDecimal.valueOf(100)).divide(capacity, 2, RoundingMode.HALF_UP);
-    BigDecimal bookedRoomNights = BigDecimal.valueOf(roomNights == null ? 0 : roomNights);
+    List<Map<String, Object>> nights = roomNights(range);
+    BigDecimal capacity = BigDecimal.valueOf(nights.stream().mapToLong(row -> ((Number) row.get("availableNights")).longValue()).sum());
+    BigDecimal bookedRoomNights = BigDecimal.valueOf(nights.stream().mapToLong(row -> ((Number) row.get("soldNights")).longValue()).sum());
+    BigDecimal bookedRevenue = nights.stream().map(row -> (BigDecimal) row.get("bookedRevenue")).reduce(BigDecimal.ZERO, BigDecimal::add);
+    BigDecimal occupancy = percentage(bookedRoomNights, capacity);
     BigDecimal adr = bookedRoomNights.signum() == 0 ? BigDecimal.ZERO : bookedRevenue.divide(bookedRoomNights, 2, RoundingMode.HALF_UP);
     BigDecimal revpar = capacity.signum() == 0 ? BigDecimal.ZERO : bookedRevenue.divide(capacity, 2, RoundingMode.HALF_UP);
     Map<String, Object> data = new LinkedHashMap<>();
@@ -80,6 +74,8 @@ public class StatisticsService {
     data.put("dirtyRooms", jdbc.queryForObject("SELECT COUNT(*) FROM room WHERE status='DIRTY'", Integer.class));
     data.put("maintenanceRooms", jdbc.queryForObject("SELECT COUNT(*) FROM room WHERE status='MAINTENANCE'", Integer.class));
     data.put("occupancyRate", occupancy);
+    data.put("soldRoomNights", bookedRoomNights);
+    data.put("availableRoomNights", capacity);
     return data;
   }
 
@@ -105,25 +101,51 @@ public class StatisticsService {
     for (Map<String, Object> target : daily.values()) {
       BigDecimal gross = money((BigDecimal) target.get("grossRevenue"));
       BigDecimal refund = money((BigDecimal) target.get("refunds"));
-      BigDecimal discount = money((BigDecimal) target.get("discounts"));
-      target.put("revenue", money(gross.subtract(refund).subtract(discount).max(BigDecimal.ZERO)));
+      target.put("revenue", money(gross.subtract(refund)));
     }
-    Integer activeRooms = jdbc.queryForObject("SELECT COUNT(*) FROM room WHERE status NOT IN ('MAINTENANCE','DISABLED','DIRTY')", Integer.class);
-    List<Map<String, Object>> occupancy = jdbc.queryForList(
-        "SELECT stay_date day, COUNT(DISTINCT room_id) occupiedRooms FROM inventory_lock "
-            + "WHERE stay_date BETWEEN ? AND ? AND expires_at IS NULL GROUP BY stay_date ORDER BY day",
-        range.from, range.to);
-    BigDecimal roomCapacity = BigDecimal.valueOf(Math.max(0, activeRooms == null ? 0 : activeRooms));
-    for (Map<String, Object> row : occupancy) {
-      Map<String, Object> target = daily.get(String.valueOf(row.get("day")));
-      if (target != null) {
-        BigDecimal occupiedRooms = BigDecimal.valueOf(((Number) row.get("occupiedRooms")).longValue());
-        target.put("occupiedRooms", occupiedRooms.intValue());
-        target.put("occupancyRate", roomCapacity.signum() == 0 ? BigDecimal.ZERO
-            : occupiedRooms.multiply(BigDecimal.valueOf(100)).divide(roomCapacity, 2, RoundingMode.HALF_UP));
-      }
+    for (Map<String, Object> row : roomNights(range)) {
+      Map<String, Object> target = daily.get(row.get("stayDate").toString());
+      BigDecimal sold = BigDecimal.valueOf(((Number) row.get("soldNights")).longValue());
+      BigDecimal capacity = BigDecimal.valueOf(((Number) row.get("availableNights")).longValue());
+      target.put("occupiedRooms", sold);
+      target.put("availableRoomNights", capacity);
+      target.put("occupancyRate", percentage(sold, capacity));
     }
     return new ArrayList<>(daily.values());
+  }
+
+  private List<Map<String, Object>> roomNights(DateRange range) {
+    return jdbc.queryForList("""
+        WITH RECURSIVE dates(stay_date) AS (
+          SELECT CAST(? AS DATE)
+          UNION ALL SELECT stay_date + INTERVAL 1 DAY FROM dates WHERE stay_date < ?
+        ),
+        sold AS (
+          SELECT d.stay_date, i.unit_price, GREATEST(0, i.quantity - (
+            SELECT COUNT(*) FROM reservation_room rr WHERE rr.reservation_item_id=i.id
+            AND rr.status<>'CHANGED' AND rr.released_from<=d.stay_date
+          )) quantity
+          FROM dates d JOIN reservation r ON d.stay_date>=r.check_in AND d.stay_date<r.check_out
+          JOIN reservation_item i ON i.reservation_id=r.id
+          WHERE r.status IN ('CONFIRMED','CHECKED_IN','PARTIALLY_CHECKED_IN','PARTIALLY_CHECKED_OUT','COMPLETED')
+        ),
+        capacity AS (
+          SELECT d.stay_date,COUNT(*) room_nights FROM dates d JOIN room rm ON DATE(rm.created_at)<=d.stay_date
+          WHERE (d.stay_date<? OR rm.status NOT IN ('MAINTENANCE','DISABLED'))
+          AND NOT EXISTS (SELECT 1 FROM inventory_override o WHERE o.room_id=rm.id AND o.stay_date=d.stay_date AND o.status='BLOCKED')
+          AND NOT EXISTS (SELECT 1 FROM room_task t WHERE t.room_id=rm.id AND t.task_type='MAINTENANCE'
+            AND t.status<>'CANCELLED' AND DATE(t.opened_at)<=d.stay_date AND (t.completed_at IS NULL OR DATE(t.completed_at)>d.stay_date))
+          GROUP BY d.stay_date
+        )
+        SELECT d.stay_date stayDate, COALESCE(SUM(s.quantity),0) soldNights,
+          COALESCE(SUM(s.quantity*s.unit_price),0) bookedRevenue, COALESCE(c.room_nights,0) availableNights
+        FROM dates d LEFT JOIN sold s ON s.stay_date=d.stay_date LEFT JOIN capacity c ON c.stay_date=d.stay_date
+        GROUP BY d.stay_date,c.room_nights ORDER BY d.stay_date
+        """, range.from, range.to, LocalDate.now(clock));
+  }
+
+  private BigDecimal percentage(BigDecimal sold, BigDecimal total) {
+    return total.signum() == 0 ? BigDecimal.ZERO : sold.multiply(BigDecimal.valueOf(100)).divide(total, 2, RoundingMode.HALF_UP);
   }
 
   private DateRange range(String from, String to) {

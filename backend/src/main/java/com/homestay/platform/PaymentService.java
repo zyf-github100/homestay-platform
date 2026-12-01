@@ -6,6 +6,8 @@ import java.time.Duration;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -137,7 +139,8 @@ public class PaymentService {
   public Map<String, Object> cancellationPreview(String orderNo, Long userId) {
     Map<String, Object> reservation = reservationForUser(orderNo, userId);
     String status = String.valueOf(reservation.get("status"));
-    if (!"PENDING_PAYMENT".equals(status) && !"CONFIRMED".equals(status)) {
+    if ((!"PENDING_PAYMENT".equals(status) && !"CONFIRMED".equals(status))
+        || ("CONFIRMED".equals(status) && !LocalDateTime.now(clock).isBefore(arrival(reservation)))) {
       return Map.of("code", "0", "message", "当前订单不能取消", "data", Map.of(
           "orderNo", orderNo, "allowed", false, "cancellationFee", BigDecimal.ZERO,
           "refundAmount", BigDecimal.ZERO));
@@ -156,16 +159,26 @@ public class PaymentService {
   @Transactional
   public Map<String, Object> cancelReservationByOperator(String orderNo, Long operatorId, String reason) {
     Map<String, Object> reservation = reservationForOperatorUpdate(orderNo);
-    return cancelReservationInternal(orderNo, operatorId, reservation, reason);
+    return cancelReservationInternal(orderNo, operatorId, reservation, reason, true);
   }
 
   private Map<String, Object> cancelReservationInternal(String orderNo, Long operatorId,
       Map<String, Object> reservation, String reason) {
+    return cancelReservationInternal(orderNo, operatorId, reservation, reason, false);
+  }
+
+  private Map<String, Object> cancelReservationInternal(String orderNo, Long operatorId,
+      Map<String, Object> reservation, String reason, boolean staff) {
     String status = String.valueOf(reservation.get("status"));
     if (!"PENDING_PAYMENT".equals(status) && !"CONFIRMED".equals(status)) {
       throw conflict("当前订单不能取消");
     }
 
+    if (!staff && "CONFIRMED".equals(status) && !LocalDateTime.now(clock).isBefore(arrival(reservation))) {
+      throw conflict("已到预定入住时间，请联系前台处理");
+    }
+    BigDecimal deposit = FrontDeskService.balance(jdbc, reservation.get("id"));
+    if (deposit != null && deposit.signum() > 0) throw conflict("请先由前台办理押金退还");
     BigDecimal collected = collectedAmount(reservation.get("id"));
     CancellationBreakdown breakdown = cancellationBreakdown(reservation, collected);
     boolean paid = collected.signum() > 0;
@@ -238,7 +251,7 @@ public class PaymentService {
 
   private Map<String, Object> reservationForUpdate(String orderNo, Long userId) {
     List<Map<String, Object>> rows = jdbc.queryForList(
-        "SELECT id, order_no, user_id, total_amount, check_in, check_out, cancellation_policy, status, payment_status FROM reservation "
+        "SELECT id, order_no, user_id, total_amount, check_in, check_out, check_in_time_snapshot, cancellation_policy, status, payment_status FROM reservation "
             + "WHERE order_no=? AND user_id=? FOR UPDATE", orderNo, userId);
     if (rows.isEmpty()) throw notFound("订单不存在");
     return rows.getFirst();
@@ -246,7 +259,7 @@ public class PaymentService {
 
   private Map<String, Object> reservationForOperatorUpdate(String orderNo) {
     List<Map<String, Object>> rows = jdbc.queryForList(
-        "SELECT id, order_no, user_id, total_amount, check_in, check_out, cancellation_policy, status, payment_status FROM reservation "
+        "SELECT id, order_no, user_id, total_amount, check_in, check_out, check_in_time_snapshot, cancellation_policy, status, payment_status FROM reservation "
             + "WHERE order_no=? FOR UPDATE", orderNo);
     if (rows.isEmpty()) throw notFound("订单不存在");
     return rows.getFirst();
@@ -254,7 +267,7 @@ public class PaymentService {
 
   private Map<String, Object> reservationForUser(String orderNo, Long userId) {
     List<Map<String, Object>> rows = jdbc.queryForList(
-        "SELECT id, order_no, user_id, total_amount, check_in, check_out, cancellation_policy, status, payment_status FROM reservation "
+        "SELECT id, order_no, user_id, total_amount, check_in, check_out, check_in_time_snapshot, cancellation_policy, status, payment_status FROM reservation "
             + "WHERE order_no=? AND user_id=?", orderNo, userId);
     if (rows.isEmpty()) throw notFound("订单不存在");
     return rows.getFirst();
@@ -268,9 +281,7 @@ public class PaymentService {
     BigDecimal fee = BigDecimal.ZERO;
     LocalDate checkIn = dateValue(reservation.get("check_in"));
     if ("CONFIRMED".equals(String.valueOf(reservation.get("status"))) && checkIn != null) {
-      LocalDate today = LocalDate.now(clock);
-      if (!today.isBefore(checkIn)) throw conflict("入住日当天或入住后不能由用户取消订单");
-      if (!today.isBefore(checkIn.minusDays(1))) {
+      if (LocalDateTime.now(clock).isAfter(arrival(reservation).minusHours(24))) {
         BigDecimal firstNight = jdbc.queryForObject(
             "SELECT COALESCE(SUM(unit_price * quantity),0) FROM reservation_item WHERE reservation_id=?",
             BigDecimal.class, reservation.get("id"));
@@ -278,6 +289,12 @@ public class PaymentService {
       }
     }
     return new CancellationBreakdown(fee, collected.subtract(fee).max(BigDecimal.ZERO));
+  }
+
+  private LocalDateTime arrival(Map<String, Object> reservation) {
+    Object value = reservation.get("check_in_time_snapshot");
+    LocalTime time = value == null ? LocalTime.of(14, 0) : LocalTime.parse(value.toString());
+    return dateValue(reservation.get("check_in")).atTime(time);
   }
 
   private LocalDate dateValue(Object value) {

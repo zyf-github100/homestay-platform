@@ -82,8 +82,20 @@ public class AdminReservationController {
     List<Map<String, Object>> orders = jdbc.queryForList("SELECT id, order_no orderNo, contact_name contactName, contact_phone contactPhone, check_in checkIn, check_out checkOut, guests, room_count roomCount, total_amount total, status, payment_status paymentStatus, cancellation_reason cancellationReason, special_request specialRequest, source, created_at createdAt FROM reservation WHERE order_no=?", orderNo);
     if (orders.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "订单不存在");
     Map<String, Object> data = new java.util.LinkedHashMap<>(orders.getFirst());
+    data.put("depositRequired", jdbc.queryForObject("SELECT deposit_required FROM reservation WHERE id=?", java.math.BigDecimal.class, data.get("id")));
+    data.put("depositBalance", FrontDeskService.balance(jdbc, data.get("id")));
+    data.put("deposits", jdbc.queryForList("SELECT id,entry_type type,amount,method,created_at createdAt FROM reservation_deposit WHERE reservation_id=? ORDER BY id",
+        data.get("id")));
+    data.putAll(jdbc.queryForMap("""
+        SELECT GREATEST(0,r.total_amount
+          + COALESCE((SELECT SUM(amount) FROM folio_charge WHERE reservation_id=r.id AND status='ACTIVE'),0)
+          - COALESCE((SELECT SUM(amount) FROM payment_adjustment WHERE reservation_id=r.id AND type='DISCOUNT'),0)) roomBill,
+          COALESCE((SELECT SUM(amount) FROM payment WHERE reservation_id=r.id AND status IN ('SUCCESS','REFUNDED')),0)
+          - COALESCE((SELECT SUM(amount) FROM payment_adjustment WHERE reservation_id=r.id AND type IN ('REFUND','REVERSAL')),0) netCollected
+        FROM reservation r WHERE r.id=?
+        """, data.get("id")));
     data.put("items", jdbc.queryForList("SELECT ri.id, COALESCE(ri.room_type_name_snapshot, rt.name) roomTypeName, COALESCE(ri.bed_type_snapshot, rt.bed_type) bedType, ri.quantity, ri.unit_price unitPrice, ri.nights, ri.cancellation_policy_snapshot cancellationPolicy FROM reservation_item ri LEFT JOIN room_type rt ON rt.id=ri.room_type_id WHERE ri.reservation_id=? ORDER BY ri.id", data.get("id")));
-    data.put("rooms", jdbc.queryForList("SELECT rr.id reservationRoomId, r.id roomId, r.room_no roomNo, r.room_type_id roomTypeId, rr.status, rr.assigned_at assignedAt, rr.check_in_at checkInAt, rr.check_out_at checkOutAt FROM reservation_room rr JOIN room r ON r.id=rr.room_id WHERE rr.reservation_id=? ORDER BY rr.id", data.get("id")));
+    data.put("rooms", jdbc.queryForList("SELECT rr.id reservationRoomId, r.id roomId, r.room_no roomNo, r.room_type_id roomTypeId, rr.status, rr.released_from releasedFrom, rr.assigned_at assignedAt, rr.check_in_at checkInAt, rr.check_out_at checkOutAt FROM reservation_room rr JOIN room r ON r.id=rr.room_id WHERE rr.reservation_id=? ORDER BY rr.id", data.get("id")));
     data.put("payments", jdbc.queryForList("SELECT payment_no paymentNo, amount, method, status, paid_at paidAt FROM payment WHERE reservation_id=? ORDER BY id", data.get("id")));
     data.put("charges", jdbc.queryForList("SELECT id, type, amount, description, status, void_reason voidReason, created_at createdAt FROM folio_charge WHERE reservation_id=? ORDER BY id", data.get("id")));
     data.put("adjustments", jdbc.queryForList("SELECT id, payment_no paymentNo, type, amount, reason, operator_id operatorId, created_at createdAt FROM payment_adjustment WHERE reservation_id=? ORDER BY id", data.get("id")));

@@ -93,6 +93,11 @@ try {
     await orderRow.click()
     const orderDialog = admin.locator('dialog[aria-labelledby="order-title"]')
     await orderDialog.getByRole('heading', { name: orderNo }).waitFor()
+    await orderDialog.getByRole('button', { name: '登记入住人' }).click()
+    await orderDialog.getByLabel('姓名', { exact: true }).fill('端到端入住人')
+    await orderDialog.getByLabel('证件号码').fill('110101199001011234')
+    await orderDialog.getByRole('button', { name: '保存入住人' }).click()
+    await orderDialog.getByText('端到端入住人', { exact: false }).waitFor()
 
     const assignSelect = orderDialog.locator('select[multiple]')
     const matchingRooms = await assignSelect.locator('option').evaluateAll((options, roomTypeName) => options

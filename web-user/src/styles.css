@@ -265,3 +265,6 @@ img { display: block; max-width: 100%; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0s !important; }
 }
+.order-filter { display: flex; align-items: center; gap: .75rem; margin-bottom: 1rem; }
+.order-filter select { font: inherit; color: inherit; padding: .4rem .65rem; }
+.order-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: .75rem; margin-top: 1rem; }

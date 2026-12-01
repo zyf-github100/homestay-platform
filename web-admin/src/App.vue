@@ -58,6 +58,9 @@ const selectedRoomIds = ref([])
 const selectedStayRoomIds = ref([])
 const stayActionBusy = ref(false)
 const stayActionError = ref('')
+const guestForm = ref(null)
+const dateForm = ref({ checkIn: '', checkOut: '' })
+const depositForm = ref({ type: 'COLLECT', amount: '', method: 'CASH' })
 const activeStayStatuses = ['CONFIRMED', 'PARTIALLY_CHECKED_IN', 'CHECKED_IN', 'PARTIALLY_CHECKED_OUT']
 const stayActive = computed(() => activeStayStatuses.includes(selectedOrder.value?.status))
 const arrivalRooms = computed(() => (selectedOrder.value?.rooms || []).filter((room) => room.status === 'ASSIGNED'))
@@ -153,6 +156,15 @@ async function loadTasks() { roomTasks.value = (await request(`/admin/room-tasks
 async function blockInventory() {
   try { await request('/admin/inventory/overrides', { method: 'POST', body: JSON.stringify({ roomId: Number(inventoryBlockForm.value.roomId), stayDate: inventoryBlockForm.value.stayDate, reason: inventoryBlockForm.value.reason }) }); inventoryBlockForm.value.reason = ''; await loadCalendar(); actionError.value = '房晚封锁已保存' } catch (e) { actionError.value = e.message }
 }
+async function unblockInventory(room, stayDate) {
+  if (!window.confirm(`解除 ${stayDate} ${room.roomNo} 的房晚封锁？`)) return
+  actionError.value = ''
+  try {
+    const params = new URLSearchParams({ roomId: room.roomId, stayDate })
+    await request(`/admin/inventory/overrides?${params}`, { method: 'DELETE' })
+    await loadCalendar()
+  } catch (e) { actionError.value = e.message }
+}
 async function updateTask(task, status) {
   try { await request(`/admin/room-tasks/${task.id}`, { method: 'PATCH', body: JSON.stringify({ status, reason: status === 'DONE' ? '任务已完成' : '' }) }); await loadTasks(); if (active.value === '实体房间') await loadRooms() } catch (e) { actionError.value = e.message }
 }
@@ -216,6 +228,9 @@ async function openOrder(order) {
       await loadRooms()
     }
     selectedOrder.value = detail.data
+    dateForm.value = { checkIn: detail.data.checkIn, checkOut: detail.data.checkOut }
+    guestForm.value = null
+    depositForm.value = { type: 'COLLECT', amount: '', method: 'CASH' }
     selectedRoomIds.value = []; selectedStayRoomIds.value = []
     changeForm.value = { newRoomId: '', reason: '', feeDifference: 0 }
     collectForm.value = { amount: '', method: 'CASH', remark: '' }
@@ -247,9 +262,60 @@ async function runStayAction(action, selectedRooms, body) {
     stayActionBusy.value = false
   }
 }
+async function updateStay(path, method, body) {
+  if (stayActionBusy.value) return false
+  stayActionError.value = ''
+  stayActionBusy.value = true
+  try {
+    await request(`/admin/reservations/${selectedOrder.value.orderNo}/${path}`, {
+      method, ...(body ? { body: JSON.stringify(body) } : {}),
+    })
+    await refreshOrder()
+    return true
+  } catch (e) {
+    stayActionError.value = e.message
+    return false
+  } finally {
+    stayActionBusy.value = false
+  }
+}
+function editStayGuest(guest) {
+  guestForm.value = { id: guest?.id, name: guest?.name || '', idType: guest?.idType || 'ID_CARD',
+    idNo: '', phone: guest?.phone || '', primary: guest ? Boolean(guest.isPrimary) : !selectedOrder.value.guests.length }
+}
+async function saveStayGuest() {
+  const { idNo, ...guest } = guestForm.value
+  if (await updateStay('guests', 'PUT', { ...guest, idNo: idNo.trim() || undefined })) guestForm.value = null
+}
+async function removeStayGuest(guest) {
+  if (window.confirm(`移除入住人 ${guest.name}？`)) {
+    if (await updateStay(`guests/${guest.id}`, 'DELETE') && guestForm.value?.id === guest.id) guestForm.value = null
+  }
+}
+async function saveDeposit() {
+  if (await updateStay('deposits', 'POST', depositForm.value)) depositForm.value.amount = ''
+}
+async function saveStayDates() {
+  if (!window.confirm('确认变更住期并重新计算房费？')) return
+  if (await updateStay('stay-dates', 'PATCH', dateForm.value)) {
+    dateForm.value = { checkIn: selectedOrder.value.checkIn, checkOut: selectedOrder.value.checkOut }
+  }
+}
+async function releaseStayRooms(action, selected) {
+  if (!selected.length) return
+  const reason = window.prompt(action === 'NO_SHOW' ? '登记未到店原因' : '登记提前离店原因')
+  if (!reason?.trim()) return
+  const roomIds = selected.map((room) => room.reservationRoomId)
+  if (await updateStay('room-releases', 'POST', { action, roomIds, reason: reason.trim() })) {
+    selectedStayRoomIds.value = selectedStayRoomIds.value.filter((id) => !roomIds.includes(id))
+  }
+}
 function checkOut() {
   if (!selectedOccupants.value.length || !window.confirm(`确认为选中的 ${selectedOccupants.value.length} 间房办理退房？`)) return
   return runStayAction('check-out', selectedOccupants.value)
+}
+async function settleCompletedRooms() {
+  if (window.confirm('确认结清并完成订单？')) await updateStay('check-out', 'POST')
 }
 function changeRoom() {
   const { newRoomId, reason, feeDifference } = changeForm.value
@@ -302,10 +368,13 @@ onMounted(() => { if (token.value) selectPage('概览') })
   <dialog ref="reviewDialog" class="admin-dialog" aria-labelledby="review-dialog-title"><form class="dialog-card" @submit.prevent="submitReviewReply"><button class="dialog-close" type="button" aria-label="关闭" @click="closeDialog(reviewDialog)">×</button><p class="eyebrow">REVIEW REPLY</p><h2 id="review-dialog-title">回复评价</h2><p v-if="selectedReview" class="dialog-sub">{{ selectedReview.displayName || '匿名房客' }}：{{ selectedReview.content || '（无文字内容）' }}</p><label for="review-reply">回复内容<textarea id="review-reply" v-model="reviewReplyForm.reply" rows="5" required aria-describedby="review-reply-hint"></textarea><small id="review-reply-hint">回复会记录到审计日志并展示给房客。</small></label><button class="primary" type="submit">提交回复 <span>→</span></button></form></dialog>
   <dialog ref="guestDialog" class="admin-dialog" aria-labelledby="guest-dialog-title"><div class="dialog-card" v-if="selectedGuest"><button class="dialog-close" type="button" aria-label="关闭" @click="closeDialog(guestDialog)">×</button><p class="eyebrow">SENSITIVE GUEST DATA</p><h2 id="guest-dialog-title">敏感资料</h2><dl class="sensitive-grid"><div><dt>姓名</dt><dd>{{ selectedGuest.name }}</dd></div><div><dt>证件类型</dt><dd>{{ selectedGuest.idType }}</dd></div><div><dt>证件号码</dt><dd>{{ selectedGuest.idNo }}</dd></div><div><dt>联系电话</dt><dd>{{ selectedGuest.phone || '—' }}</dd></div></dl><p class="dialog-sub">本次查看已写入审计日志。</p></div></dialog>
 </template></section>
-    <section v-else-if="active === '民宿设置'" class="panel list-panel"><div class="panel-head"><div><p class="eyebrow">PROPERTY SETTINGS</p><h2>民宿资料设置</h2></div><span class="status-chip" :class="propertyForm.status === 'OPEN' ? 'ok' : 'muted'">{{ propertyForm.status === 'OPEN' ? '营业中' : '已停业' }}</span></div><form class="property-form" @submit.prevent="saveProperty"><div class="form-grid"><label>民宿名称<input v-model="propertyForm.name" required></label><label>联系电话<input v-model="propertyForm.phone"></label></div><label>地址<input v-model="propertyForm.address" required></label><label>简介<textarea v-model="propertyForm.description" rows="3"></textarea></label><div class="form-grid"><label>入住时间<input v-model="propertyForm.checkInTime" type="time"></label><label>退房时间<input v-model="propertyForm.checkOutTime" type="time"></label></div><div class="form-grid"><label>入住规则<textarea v-model="propertyForm.checkInRule" rows="3" placeholder="例如：14:00 后办理入住"></textarea></label><label>退房规则<textarea v-model="propertyForm.checkOutRule" rows="3" placeholder="例如：12:00 前退房"></textarea></label></div><label>营业状态<select v-model="propertyForm.status"><option value="OPEN">营业中</option><option value="CLOSED">暂停营业</option></select></label><button class="primary compact-button" type="submit">保存民宿资料 <span>→</span></button></form></section>
+    <section v-else-if="active === '民宿设置'" class="panel list-panel"><div class="panel-head"><div><p class="eyebrow">PROPERTY SETTINGS</p><h2>民宿资料设置</h2></div><span class="status-chip" :class="propertyForm.status === 'OPEN' ? 'ok' : 'muted'">{{ propertyForm.status === 'OPEN' ? '营业中' : '已停业' }}</span></div><form class="property-form" @submit.prevent="saveProperty"><div class="form-grid"><label>民宿名称<input v-model="propertyForm.name" required></label><label>联系电话<input v-model="propertyForm.phone"></label></div><label>地址<input v-model="propertyForm.address" required></label><label>简介<textarea v-model="propertyForm.description" rows="3"></textarea></label><div class="form-grid"><label>入住时间<input v-model="propertyForm.checkInTime" type="time"></label><label>每间房押金（元）<input v-model.number="propertyForm.depositPerRoom" type="number" min="0" step="0.01"></label><label>退房时间<input v-model="propertyForm.checkOutTime" type="time"></label></div><div class="form-grid"><label>入住规则<textarea v-model="propertyForm.checkInRule" rows="3" placeholder="例如：14:00 后办理入住"></textarea></label><label>退房规则<textarea v-model="propertyForm.checkOutRule" rows="3" placeholder="例如：12:00 前退房"></textarea></label></div><label>营业状态<select v-model="propertyForm.status"><option value="OPEN">营业中</option><option value="CLOSED">暂停营业</option></select></label><button class="primary compact-button" type="submit">保存民宿资料 <span>→</span></button></form></section>
     <section v-else-if="active === '房型管理'" class="panel list-panel"><div class="panel-head"><div><p class="eyebrow">ROOM TYPES</p><h2>房型管理</h2></div><button class="primary compact-button" type="button" @click="newRoomType">+ 新增房型</button></div><div v-if="loading" class="empty">正在加载…</div><div v-else-if="roomTypes.length" class="data-table"><div class="data-row data-head"><span>房型</span><span>价格</span><span>状态</span><span>操作</span></div><div v-for="room in roomTypes" :key="room.id" class="data-row"><div><strong>{{ room.name }}</strong><small>{{ room.description || room.bedType }} · {{ room.images?.length || 0 }} 张图片 · {{ room.facilities?.length || 0 }} 项设施</small></div><span>{{ money(room.price) }} / 晚</span><em :class="room.status === 'PUBLISHED' ? 'ok' : 'muted'">{{ room.status === 'PUBLISHED' ? '已上架' : '已下架' }}</em><div class="row-actions"><button type="button" @click="editRoomType(room)">编辑</button><button type="button" @click="openMedia(room)">图片/设施</button><button type="button" @click="toggleRoomType(room)">{{ room.status === 'PUBLISHED' ? '下架' : '上架' }}</button></div></div></div><div v-else class="empty"><strong>还没有房型</strong><small>点击右上角新增第一个房型。</small></div></section>
     <section v-else-if="active === '实体房间'" class="panel list-panel"><div class="panel-head"><div><p class="eyebrow">ROOMS</p><h2>实体房间</h2></div><button class="primary compact-button" type="button" @click="newRoom">+ 新增房间</button></div><div v-if="loading" class="empty">正在加载…</div><div v-else class="data-table"><div class="data-row data-head"><span>房号</span><span>房型</span><span>状态</span><span>操作</span></div><div v-for="room in rooms" :key="room.id" class="data-row"><div><strong>{{ room.roomNo }}</strong><small>{{ room.floorNo || '—' }}</small></div><span>{{ room.roomTypeName }}</span><em :class="room.status === 'AVAILABLE' ? 'ok' : 'muted'">{{ roomStatusLabel(room.status) }}</em><div class="row-actions"><button type="button" @click="editRoom(room)">编辑</button><button v-if="['AVAILABLE','DIRTY'].includes(room.status)" type="button" @click="setRoomStatus(room, 'MAINTENANCE')">报修</button><button v-if="room.status === 'AVAILABLE'" type="button" @click="setRoomStatus(room, 'DISABLED')">停用</button><button v-if="room.status === 'DIRTY'" type="button" @click="setRoomStatus(room, 'AVAILABLE')">已清洁</button><button v-if="room.status === 'MAINTENANCE' || room.status === 'DISABLED'" type="button" @click="setRoomStatus(room, 'AVAILABLE')">恢复可售</button></div></div></div></section>
-    <section v-else-if="active === '房态日历'" class="panel list-panel"><div class="panel-head"><div><p class="eyebrow">INVENTORY CALENDAR</p><h2>房晚库存和房态日历</h2></div><div class="calendar-toolbar"><label>开始日期<input v-model="calendarFrom" type="date"></label><button class="secondary" type="button" @click="loadCalendar">查询</button></div></div><div class="inline-form-card inventory-override-form"><h3>人工封房</h3><div class="form-grid"><label>房间<select v-model="inventoryBlockForm.roomId"><option value="" disabled>选择房间</option><option v-for="room in rooms" :key="room.id" :value="room.id">{{ room.roomNo }} · {{ room.roomTypeName }}</option></select></label><label>日期<input v-model="inventoryBlockForm.stayDate" type="date"></label><label>原因<input v-model="inventoryBlockForm.reason" placeholder="例如：房东自留、设备检修"></label><button class="secondary" type="button" :disabled="!inventoryBlockForm.roomId || !inventoryBlockForm.reason" @click="blockInventory">封锁房晚</button></div></div><div v-if="loading" class="empty">正在加载…</div><div v-else-if="calendarData" class="calendar-grid"><article v-for="day in calendarData.days" :key="day.date" class="calendar-day"><header><strong>{{ day.date }}</strong><small>可售 {{ day.summary.available }} · 预订 {{ day.summary.reserved }} · 封锁 {{ day.summary.blocked || 0 }}</small></header><div class="calendar-summary"><span class="available">可售 {{ day.summary.available }}</span><span class="reserved">预订 {{ day.summary.reserved }}</span><span class="occupied">入住 {{ day.summary.occupied }}</span><span class="maintenance">维修 {{ day.summary.maintenance }}</span><span class="disabled">停用 {{ day.summary.disabled }}</span><span class="dirty">待清洁 {{ day.summary.dirty }}</span><span class="blocked">人工封锁 {{ day.summary.blocked || 0 }}</span></div><div class="calendar-rooms"><span v-for="room in day.rooms" :key="room.roomId" :class="['room-pill', room.category.toLowerCase()]" :title="room.roomTypeName">{{ room.roomNo }}</span></div></article></div><div v-else class="empty"><strong>暂无日历数据</strong><small>选择日期后查询房态。</small></div></section>
+    <section v-else-if="active === '房态日历'" class="panel list-panel"><div class="panel-head"><div><p class="eyebrow">INVENTORY CALENDAR</p><h2>房晚库存和房态日历</h2></div><div class="calendar-toolbar"><label>开始日期<input v-model="calendarFrom" type="date"></label><button class="secondary" type="button" @click="loadCalendar">查询</button></div></div><div class="inline-form-card inventory-override-form"><h3>人工封房</h3><div class="form-grid"><label>房间<select v-model="inventoryBlockForm.roomId"><option value="" disabled>选择房间</option><option v-for="room in rooms" :key="room.id" :value="room.id">{{ room.roomNo }} · {{ room.roomTypeName }}</option></select></label><label>日期<input v-model="inventoryBlockForm.stayDate" type="date"></label><label>原因<input v-model="inventoryBlockForm.reason" placeholder="例如：房东自留、设备检修"></label><button class="secondary" type="button" :disabled="!inventoryBlockForm.roomId || !inventoryBlockForm.reason" @click="blockInventory">封锁房晚</button></div></div><div v-if="loading" class="empty">正在加载…</div><div v-else-if="calendarData" class="calendar-grid"><article v-for="day in calendarData.days" :key="day.date" class="calendar-day"><header><strong>{{ day.date }}</strong><small>可售 {{ day.summary.available }} · 预订 {{ day.summary.reserved }} · 封锁 {{ day.summary.blocked || 0 }}</small></header><div class="calendar-summary"><span class="available">可售 {{ day.summary.available }}</span><span class="reserved">预订 {{ day.summary.reserved }}</span><span class="occupied">入住 {{ day.summary.occupied }}</span><span class="maintenance">维修 {{ day.summary.maintenance }}</span><span class="disabled">停用 {{ day.summary.disabled }}</span><span class="dirty">待清洁 {{ day.summary.dirty }}</span><span class="blocked">人工封锁 {{ day.summary.blocked || 0 }}</span></div><div class="calendar-rooms"><template v-for="room in day.rooms" :key="room.roomId">
+      <button v-if="room.category === 'BLOCKED'" class="room-pill blocked" type="button" :title="room.blockReason" @click="unblockInventory(room, day.date)">{{ room.roomNo }} · 解封</button>
+      <span v-else :class="['room-pill', room.category.toLowerCase()]" :title="room.roomTypeName">{{ room.roomNo }}</span>
+    </template></div></article></div><div v-else class="empty"><strong>暂无日历数据</strong><small>选择日期后查询房态。</small></div></section>
     <section v-else-if="active === '房务任务'" class="panel list-panel"><div class="panel-head"><div><p class="eyebrow">HOUSEKEEPING & MAINTENANCE</p><h2>保洁维修任务</h2></div><div class="toolbar"><select v-model="taskStatusFilter" @change="loadTasks"><option value="OPEN">待处理</option><option value="IN_PROGRESS">处理中</option><option value="DONE">已完成</option><option value="">全部</option></select><select v-model="taskTypeFilter" @change="loadTasks"><option value="">全部类型</option><option value="HOUSEKEEPING">保洁</option><option value="MAINTENANCE">维修</option></select><button class="secondary" type="button" @click="loadTasks">刷新</button></div></div><div v-if="loading" class="empty">正在加载…</div><div v-else-if="roomTasks.length" class="data-table"><div class="data-row data-head"><span>房间</span><span>类型</span><span>原因</span><span>状态</span><span>操作</span></div><div v-for="task in roomTasks" :key="task.id" class="data-row"><div><strong>{{ task.roomNo }}</strong><small>{{ task.roomTypeName }} · {{ formatDate(task.openedAt) }}</small></div><span>{{ task.taskType === 'HOUSEKEEPING' ? '退房保洁' : '维修' }}</span><span>{{ task.reason || '—' }}</span><em>{{ task.status }}</em><div class="row-actions"><button v-if="task.status === 'OPEN'" type="button" @click="updateTask(task, 'IN_PROGRESS')">开始处理</button><button v-if="['OPEN','IN_PROGRESS'].includes(task.status)" type="button" @click="updateTask(task, 'DONE')">完成</button></div></div></div><div v-else class="empty"><strong>没有待处理任务</strong><small>退房或报修后，任务会自动出现在这里。</small></div></section>
     <section v-else-if="active === '订单管理'" class="panel list-panel">
       <div class="panel-head"><div><p class="eyebrow">RESERVATIONS</p><h2>订单管理</h2></div><div class="panel-actions"><button class="secondary" type="button" @click="loadReservations">刷新</button><button class="primary compact-button" type="button" @click="openManualOrder">+ 人工创建订单</button></div></div>
@@ -339,14 +408,61 @@ onMounted(() => { if (token.value) selectPage('概览') })
         <input v-model="selectedStayRoomIds" type="checkbox" :value="room.reservationRoomId" :disabled="stayActionBusy">
         {{ room.roomNo }} · {{ statusLabel(room.status) }}
       </label><span v-else>{{ room.roomNo }} · {{ statusLabel(room.status) }}</span></li><li v-if="!selectedOrder.rooms?.length">尚未分房</li></ul><h3>入住人</h3>
-    <ul class="assigned-list"><li v-for="guest in selectedOrder.guests" :key="guest.id">{{ guest.name }} · {{ guest.idNoMasked }}</li><li v-if="!selectedOrder.guests?.length">尚未登记入住人</li></ul><h3>附加费用</h3>
+    <ul class="assigned-list">
+      <li v-for="guest in selectedOrder.guests" :key="guest.id">
+        {{ guest.name }} · {{ guest.idNoMasked }}<template v-if="guest.isPrimary"> · 主要入住人</template>
+        <template v-if="stayActive || selectedOrder.status === 'PENDING_PAYMENT'">
+          <button type="button" @click="editStayGuest(guest)">编辑</button>
+          <button type="button" :disabled="stayActionBusy" @click="removeStayGuest(guest)">移除</button>
+        </template>
+      </li>
+      <li v-if="!selectedOrder.guests?.length">尚未登记入住人</li>
+    </ul>
+    <div v-if="stayActive || selectedOrder.status === 'PENDING_PAYMENT'">
+      <button v-if="!guestForm" class="secondary" type="button" @click="editStayGuest()">登记入住人</button>
+      <form v-else class="action-block" @submit.prevent="saveStayGuest">
+        <div class="form-grid">
+          <label>姓名<input v-model.trim="guestForm.name" required maxlength="80"></label>
+          <label>证件类型<select v-model="guestForm.idType"><option value="ID_CARD">身份证</option><option value="PASSPORT">护照</option><option value="OTHER">其他</option></select></label>
+          <label>证件号码<input v-model.trim="guestForm.idNo" autocomplete="off" maxlength="64" :required="!guestForm.id" :placeholder="guestForm.id ? '留空保留原证件' : ''"></label>
+          <label>电话<input v-model.trim="guestForm.phone" type="tel" maxlength="32"></label>
+          <label class="stay-room-option"><input v-model="guestForm.primary" type="checkbox">主要入住人</label>
+        </div>
+        <div class="panel-actions"><button class="primary" :disabled="stayActionBusy">保存入住人</button><button class="secondary" type="button" @click="guestForm = null">取消编辑</button></div>
+      </form>
+    </div>
+    <form v-if="stayActive" class="action-block" @submit.prevent="saveStayDates">
+      <h3>{{ selectedOrder.status === 'CONFIRMED' ? '订单改期' : '续住' }}</h3>
+      <div class="form-grid">
+        <label>入住日期<input v-model="dateForm.checkIn" type="date" :disabled="selectedOrder.status !== 'CONFIRMED'" required></label>
+        <label>离店日期<input v-model="dateForm.checkOut" type="date" required></label>
+      </div>
+      <button class="secondary" :disabled="stayActionBusy || (dateForm.checkIn === selectedOrder.checkIn && dateForm.checkOut === selectedOrder.checkOut)">更新住期</button>
+    </form>
+    <section v-if="selectedOrder.depositRequired > 0 || selectedOrder.deposits?.length" class="action-block">
+      <h3>押金</h3>
+      <p>应收 {{ money(selectedOrder.depositRequired) }} · 未退 {{ money(selectedOrder.depositBalance) }}</p>
+      <ul v-if="selectedOrder.deposits?.length" class="assigned-list">
+        <li v-for="entry in selectedOrder.deposits" :key="entry.id">
+          {{ entry.type === 'COLLECT' ? '收取' : '退还' }} {{ money(entry.amount) }} · {{ formatDate(entry.createdAt) }}
+        </li>
+      </ul>
+      <form v-if="stayActive || selectedOrder.depositBalance > 0" class="form-grid" @submit.prevent="saveDeposit">
+        <label>押金操作<select v-model="depositForm.type"><option value="COLLECT" :disabled="!stayActive">收取</option><option value="REFUND">退还</option></select></label>
+        <label>押金金额<input v-model.number="depositForm.amount" type="number" min="0.01" step="0.01" required></label>
+        <label>押金方式<select v-model="depositForm.method"><option>CASH</option><option>CARD</option><option>OTHER</option></select></label>
+        <button class="secondary" :disabled="stayActionBusy">登记押金</button>
+      </form>
+    </section>
+    <h3>附加费用</h3>
     <ul class="assigned-list"><li v-for="charge in selectedOrder.charges" :key="charge.id">{{ charge.type }} · {{ money(charge.amount) }} · {{ charge.description || "—" }} · {{ charge.status === 'VOID' ? '已冲正' : '有效' }} <button v-if="charge.status !== 'VOID'" type="button" @click="voidCharge(charge)">冲正</button></li><li v-if="!selectedOrder.charges?.length">暂无附加费用</li></ul><div v-if="selectedOrder.status === 'CONFIRMED' && !selectedOrder.rooms?.length" class="action-block"><label>选择房间<small>按订单房间数选择</small><select v-model="selectedRoomIds" multiple><option v-for="room in rooms.filter((item) => ['AVAILABLE','RESERVED'].includes(item.status))" :key="room.id" :value="room.id">{{ room.roomNo }} · {{ room.roomTypeName }}</option></select></label><button class="primary" type="button" @click="assignRooms">确认分房</button></div>
     <p v-if="stayActionError" class="error" role="alert">{{ stayActionError }}</p>
     <div v-if="stayActive && arrivalRooms.length" class="action-block">
       <button class="primary" type="button" :disabled="stayActionBusy || !selectedArrivals.length" @click="runStayAction('check-in', selectedArrivals)">办理入住</button>
+      <button class="secondary" type="button" :disabled="stayActionBusy || !selectedArrivals.length" @click="releaseStayRooms('NO_SHOW', selectedArrivals)">登记所选房间未到店</button>
     </div>
     <div v-if="stayActive && occupiedRooms.length" class="action-block">
-      <template v-if="selectedOccupants.length === 1">
+      <template v-if="selectedOccupants.length === 1 && !selectedOccupants[0].releasedFrom">
         <label>换房到
           <select v-model="changeForm.newRoomId">
             <option value="">选择新房间</option>
@@ -357,8 +473,16 @@ onMounted(() => { if (token.value) selectPage('概览') })
         <label>费用差额<input v-model="changeForm.feeDifference" type="number" step="0.01"></label>
         <button class="secondary" type="button" :disabled="stayActionBusy || !replacementRooms.some((room) => room.id === changeForm.newRoomId) || !changeForm.reason.trim()" @click="changeRoom">提交换房</button>
       </template>
+      <button class="secondary" type="button" :disabled="stayActionBusy || !selectedOccupants.length || selectedOccupants.some(room => room.releasedFrom)" @click="releaseStayRooms('EARLY_DEPARTURE', selectedOccupants)">重算提前离店房费</button>
       <button class="primary" type="button" :disabled="stayActionBusy || !selectedOccupants.length" @click="checkOut">办理退房</button>
     </div>
+    <p v-if="selectedOrder.roomBill != null">
+      应结 {{ money(selectedOrder.roomBill) }} · 实收 {{ money(selectedOrder.netCollected) }}
+      <strong v-if="selectedOrder.roomBill > selectedOrder.netCollected"> · 待收 {{ money(selectedOrder.roomBill - selectedOrder.netCollected) }}</strong>
+      <strong v-if="selectedOrder.roomBill < selectedOrder.netCollected"> · 待退 {{ money(selectedOrder.netCollected - selectedOrder.roomBill) }}</strong>
+    </p>
+    <button v-if="selectedOrder.status === 'PARTIALLY_CHECKED_OUT' && !occupiedRooms.length && !arrivalRooms.length"
+      class="primary" type="button" :disabled="stayActionBusy" @click="settleCompletedRooms">完成结算</button>
     <div v-if="['PENDING_PAYMENT','CONFIRMED','CHECKED_IN','PARTIALLY_CHECKED_IN','PARTIALLY_CHECKED_OUT'].includes(selectedOrder.status)" class="action-block"><label>收款金额<input v-model="collectForm.amount" type="number" min="0.01" step="0.01"></label><label>方式<select v-model="collectForm.method"><option>CASH</option><option>CARD</option><option>OTHER</option></select></label><button class="secondary" type="button" @click="collectPayment">登记收款</button></div><div class="action-block"><label>附加费用类型<input v-model="chargeForm.type" placeholder="例如：MINIBAR"></label><label>费用金额<input v-model="chargeForm.amount" type="number" min="0.01" step="0.01"></label><label>费用说明<input v-model="chargeForm.description" placeholder="例如：房内饮料"></label><button class="secondary" type="button" @click="addCharge">登记附加费用</button></div><div v-if="selectedOrder.status !== 'CANCELLED' && selectedOrder.status !== 'NO_SHOW'" class="action-block"><h3>结算调整</h3><div class="form-grid"><label>类型<select v-model="settlementForm.type"><option value="REFUND">退款</option><option value="REVERSAL">收款冲正</option><option value="DISCOUNT">折扣</option></select></label><label>金额<input v-model="settlementForm.amount" type="number" min="0.01" step="0.01"></label><label>原因<input v-model="settlementForm.reason" required placeholder="必须填写原因"></label></div><button class="secondary" type="button" @click="adjustSettlement">登记调整</button></div><div v-if="selectedOrder.adjustments?.length" class="action-block"><h3>结算调整记录</h3>
     <ul class="assigned-list"><li v-for="adjustment in selectedOrder.adjustments" :key="adjustment.id">{{ adjustment.type }} · {{ money(adjustment.amount) }} · {{ adjustment.reason }}</li></ul></div><div v-if="selectedOrder.events?.length" class="action-block"><h3>订单事件</h3>
     <ul class="assigned-list"><li v-for="event in selectedOrder.events" :key="event.id">{{ event.eventType }} · {{ event.fromStatus || '—' }} → {{ event.toStatus || '—' }} · {{ event.reason || '—' }}</li></ul></div></div></dialog>

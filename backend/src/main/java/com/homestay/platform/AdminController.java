@@ -49,7 +49,7 @@ public class AdminController {
   public record RoomRequest(@NotNull Long roomTypeId, @NotBlank String roomNo, String floorNo, String status, String remark) {}
   public record PropertySettingsRequest(@NotBlank String name, String description, @NotBlank String address,
       String phone, String checkInTime, String checkOutTime, String checkInRule, String checkOutRule,
-      @NotBlank String status) {}
+      @NotBlank String status, @PositiveOrZero @jakarta.validation.constraints.Digits(integer = 10, fraction = 2) BigDecimal depositPerRoom) {}
   public record ImageRequest(@NotBlank @Size(max = 500) String imageUrl, String altText, Integer sortOrder) {}
   public record FacilityRequest(@NotBlank String name, Integer sortOrder) {}
   public record MediaRequest(List<@Valid ImageRequest> images, List<@Valid FacilityRequest> facilities) {}
@@ -105,7 +105,7 @@ public class AdminController {
   @GetMapping({"/property", "/property/settings"})
   public Map<String, Object> property(@RequestHeader(value = "Authorization", required = false) String authorization) {
     guard(authorization, "property:view");
-    List<Map<String, Object>> rows = jdbc.queryForList("SELECT id, name, description, address, phone, check_in_time checkInTime, check_out_time checkOutTime, check_in_rule checkInRule, check_out_rule checkOutRule, status FROM property ORDER BY id LIMIT 1");
+    List<Map<String, Object>> rows = jdbc.queryForList("SELECT id, name, description, address, phone, check_in_time checkInTime, check_out_time checkOutTime, check_in_rule checkInRule, check_out_rule checkOutRule, deposit_per_room depositPerRoom, status FROM property ORDER BY id LIMIT 1");
     if (rows.isEmpty()) throw notFound("民宿资料不存在");
     return Map.of("code", "0", "message", "success", "data", rows.getFirst());
   }
@@ -116,9 +116,9 @@ public class AdminController {
     Long operatorId = session.requirePermission(authorization, "property:manage").id();
     if (!Set.of("OPEN", "CLOSED").contains(body.status())) throw badRequest("营业状态不合法");
     Long propertyId = propertyId();
-    jdbc.update("UPDATE property SET name=?, description=?, address=?, phone=?, check_in_time=?, check_out_time=?, check_in_rule=?, check_out_rule=?, status=? WHERE id=?",
+    jdbc.update("UPDATE property SET name=?, description=?, address=?, phone=?, check_in_time=?, check_out_time=?, check_in_rule=?, check_out_rule=?, status=?, deposit_per_room=COALESCE(?,deposit_per_room) WHERE id=?",
         body.name().trim(), body.description(), body.address().trim(), body.phone(), timeOrDefault(body.checkInTime(), "14:00:00"),
-        timeOrDefault(body.checkOutTime(), "12:00:00"), body.checkInRule(), body.checkOutRule(), body.status(), propertyId);
+        timeOrDefault(body.checkOutTime(), "12:00:00"), body.checkInRule(), body.checkOutRule(), body.status(), body.depositPerRoom(), propertyId);
     recordAudit(operatorId, "PROPERTY_UPDATE", "PROPERTY", propertyId, "更新民宿资料");
     return Map.of("code", "0", "message", "民宿资料已保存");
   }

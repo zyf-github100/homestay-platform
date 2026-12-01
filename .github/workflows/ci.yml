@@ -118,6 +118,10 @@ jobs:
           ADMIN_WEB_URL: http://127.0.0.1:8088/admin/
           PLAYWRIGHT_MODULE: ${{ runner.temp }}/playwright/node_modules/playwright/index.js
         run: node tests/e2e.mjs
+      - name: Run stay lifecycle smoke
+        env:
+          API_BASE_URL: http://127.0.0.1:8088/api/v1
+        run: node tests/stay-lifecycle-smoke.mjs
       - name: Show service logs on failure
         if: failure()
         run: docker compose --env-file ci.env -f deploy/docker-compose.yml logs --no-color

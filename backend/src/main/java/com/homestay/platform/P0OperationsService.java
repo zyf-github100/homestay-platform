@@ -91,10 +91,21 @@ public class P0OperationsService {
     String status = String.valueOf(reservation.get("status"));
     if (!List.of("CONFIRMED", "ASSIGNED").contains(status)) throw conflict("当前订单不能标记未入住");
     LocalDate checkIn = dateValue(reservation.get("check_in"));
-    if (checkIn != null && LocalDate.now(clock).isBefore(checkIn)) throw conflict("入住日期尚未到达");
+    if (checkIn != null && LocalDateTime.now(clock).isBefore(checkIn.atTime(
+        java.time.LocalTime.parse(reservation.get("check_in_time_snapshot").toString())))) {
+      throw conflict("尚未到预定入住时间");
+    }
+    if (FrontDeskService.balance(jdbc, reservation.get("id")).signum() > 0) throw conflict("请先办理押金退还");
     String detail = reason == null || reason.isBlank() ? "超过入住时间未到店" : reason.trim();
     jdbc.update("UPDATE reservation SET status='NO_SHOW', no_show_at=NOW(), no_show_by=?, cancellation_reason=? WHERE id=?",
         operatorId, detail, reservation.get("id"));
+    jdbc.update("UPDATE reservation_room SET status='NO_SHOW',released_from=? WHERE reservation_id=? AND status='ASSIGNED'",
+        checkIn, reservation.get("id"));
+    jdbc.update("""
+        UPDATE reservation SET total_amount=LEAST(total_amount, (
+          SELECT COALESCE(SUM(unit_price*quantity),0) FROM reservation_item WHERE reservation_id=?
+        )) WHERE id=?
+        """, reservation.get("id"), reservation.get("id"));
     releaseInventory(orderNo);
     event(reservation, "NO_SHOW", status, "NO_SHOW", detail, operatorId);
     audit.record(operatorId, "RESERVATION_NO_SHOW", "RESERVATION", orderNo, "SUCCESS", detail);
@@ -122,8 +133,7 @@ public class P0OperationsService {
   public Map<String, Object> blockInventory(Long roomId, LocalDate stayDate, Long operatorId, String reason) {
     if (stayDate == null || stayDate.isBefore(LocalDate.now(clock))) throw badRequest("封房日期不能早于今天");
     if (reason == null || reason.isBlank()) throw badRequest("封房原因不能为空");
-    Integer roomCount = jdbc.queryForObject("SELECT COUNT(*) FROM room WHERE id=?", Integer.class, roomId);
-    if (roomCount == null || roomCount == 0) throw notFound("房间不存在");
+    if (jdbc.queryForList("SELECT id FROM room WHERE id=? FOR UPDATE", roomId).isEmpty()) throw notFound("房间不存在");
     Integer occupied = jdbc.queryForObject("SELECT COUNT(*) FROM inventory_lock WHERE room_id=? AND stay_date=?", Integer.class, roomId, stayDate);
     if (occupied != null && occupied > 0) throw conflict("该日期已有订单占用，不能封房");
     jdbc.update("INSERT INTO inventory_override(room_id,stay_date,status,reason,operator_id) VALUES(?,?, 'BLOCKED',?,?) "
@@ -179,16 +189,16 @@ public class P0OperationsService {
   }
 
   private Map<String, Object> reservationForUpdate(String orderNo) {
-    List<Map<String, Object>> rows = jdbc.queryForList("SELECT id, order_no, check_in, check_out, total_amount, status, payment_status FROM reservation WHERE order_no=? FOR UPDATE", orderNo);
+    List<Map<String, Object>> rows = jdbc.queryForList("SELECT id, order_no, check_in, check_out, check_in_time_snapshot, total_amount, status, payment_status FROM reservation WHERE order_no=? FOR UPDATE", orderNo);
     if (rows.isEmpty()) throw notFound("订单不存在");
     return rows.getFirst();
   }
 
-  private void refreshPaymentStatus(Map<String, Object> reservation) {
+  void refreshPaymentStatus(Map<String, Object> reservation) {
     Long id = longValue(reservation.get("id"));
-    BigDecimal due = outstanding(reservation).add(netCollected(id));
+    BigDecimal due = roomAndCharges(id).subtract(adjustmentSum(id, "DISCOUNT")).max(BigDecimal.ZERO);
     BigDecimal collected = netCollected(id);
-    String next = collected.signum() == 0 ? "UNPAID" : collected.compareTo(due) >= 0 ? "PAID" : "PARTIAL";
+    String next = collected.compareTo(due) >= 0 ? "PAID" : collected.signum() == 0 ? "UNPAID" : "PARTIAL";
     jdbc.update("UPDATE reservation SET payment_status=? WHERE id=? AND status NOT IN ('CANCELLED','NO_SHOW','COMPLETED')", next, id);
   }
 

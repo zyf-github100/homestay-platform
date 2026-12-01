@@ -48,6 +48,11 @@ const editingGuestId = ref(null)
 const guestError = ref('')
 const guestForm = ref({ name: '', gender: '', phone: '', idType: 'ID_CARD', idNo: '', remark: '' })
 const reviewBusy = ref(false)
+const orderStatus = ref('')
+const orderPage = ref(1)
+const orderPageCount = ref(0)
+const orderStatuses = ['PENDING_PAYMENT', 'CONFIRMED', 'PARTIALLY_CHECKED_IN', 'CHECKED_IN', 'PARTIALLY_CHECKED_OUT', 'COMPLETED', 'CANCELLED', 'NO_SHOW']
+const reviewableOrders = ref([])
 const reviewError = ref('')
 const reviewForm = ref({ orderNo: '', score: 5, content: '' })
 const reviewedOrders = ref(new Set())
@@ -86,7 +91,7 @@ const priceFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', timeZone: 'UTC' })
 const formatPrice = (value) => priceFormat.format(value)
 const formatStayDate = (value) => dateFormat.format(new Date(value))
-const completedOrders = computed(() => orders.value.filter((order) => order.status === 'COMPLETED'))
+const completedOrders = computed(() => reviewableOrders.value)
 const paymentStatusLabel = computed(() => ({ PENDING: '待支付', SUCCESS: '支付成功', FAILED: '支付失败', CANCELLED: '支付已取消', EXPIRED: '支付已过期' }[selectedPayment.value?.status] || selectedPayment.value?.status || '待支付'))
 
 class ApiError extends Error {
@@ -307,7 +312,28 @@ async function loadOrders() {
   pageBusy.value = true
   pageError.value = ''
   try {
-    orders.value = (await request('/reservations', { headers: userHeaders() })).data || []
+    if (page.value === 'reviews') {
+      const completed = []
+      let next = 1
+      let pages = 1
+      while (next <= pages) {
+        const payload = await request(`/reservations?status=COMPLETED&page=${next++}&size=50`, { headers: userHeaders() })
+        completed.push(...(payload.data || []))
+        pages = payload.totalPages
+      }
+      reviewableOrders.value = completed
+    } else {
+      const params = new URLSearchParams({ page: orderPage.value })
+      if (orderStatus.value) params.set('status', orderStatus.value)
+      let payload = await request(`/reservations?${params}`, { headers: userHeaders() })
+      if (orderPage.value > Math.max(1, payload.totalPages)) {
+        orderPage.value = Math.max(1, payload.totalPages)
+        params.set('page', orderPage.value)
+        payload = await request(`/reservations?${params}`, { headers: userHeaders() })
+      }
+      orderPageCount.value = payload.totalPages
+      orders.value = payload.data || []
+    }
   } catch (error) {
     handlePageError(error)
   } finally {
@@ -540,11 +566,10 @@ async function deleteGuest(guest) {
   }
 }
 
-function openReview(order) {
+async function openReview(order) {
   reviewForm.value = { orderNo: order.orderNo, score: 5, content: '' }
   reviewError.value = ''
-  page.value = 'reviews'
-  scrollTop()
+  await openPage('reviews')
 }
 async function submitReview() {
   reviewBusy.value = true
@@ -716,10 +741,21 @@ onMounted(() => { loadRooms(); if (authToken.value) loadNotifications() })
         <div v-if="pageError" class="error-banner" role="alert"><span>{{ pageError }}</span><button type="button" @click="retryPage">重试</button></div>
 
         <template v-if="page === 'orders'">
+          <label class="order-filter">订单状态
+            <select v-model="orderStatus" :disabled="pageBusy" @change="orderPage = 1; loadOrders()">
+              <option value="">全部状态</option>
+              <option v-for="status in orderStatuses" :key="status" :value="status">{{ statusLabel(status) }}</option>
+            </select>
+          </label>
           <div v-if="pageBusy" class="loading-state" role="status">正在加载订单…</div>
-          <div v-else-if="!orders.length" class="empty-state"><strong>还没有订单</strong><span>去精选房型选一处喜欢的角落吧。</span><button class="primary-button" type="button" @click="page = 'home'; scrollTop()">浏览房型</button></div>
+          <div v-else-if="!orders.length" class="empty-state"><strong>{{ orderStatus ? '没有符合状态的订单' : '还没有订单' }}</strong><span v-if="!orderStatus">去精选房型选一处喜欢的角落吧。</span><button v-if="!orderStatus" class="primary-button" type="button" @click="page = 'home'; scrollTop()">浏览房型</button></div>
           <div v-else class="orders-page-list"><article v-for="order in orders" :key="order.orderNo" class="order-card"><div class="order-card-head"><div><p class="eyebrow">ORDER {{ order.orderNo }}</p><h2>{{ order.checkIn }} → {{ order.checkOut }}</h2><p>{{ order.contactName }} · {{ order.roomCount }} 间房<template v-if="Number.isInteger(order.guests)"> · {{ order.guests }} 位入住</template></p></div><span class="status-pill" :class="`status-${order.status.toLowerCase()}`">{{ statusLabel(order.status) }}</span></div><div class="order-card-foot"><div><strong>¥{{ Number(order.total).toLocaleString() }}</strong><span>{{ paymentLabel(order.paymentStatus) }}</span></div><div class="order-actions"><button class="secondary-button" type="button" @click="openOrderDetail(order.orderNo)">查看详情</button><button v-if="order.status === 'PENDING_PAYMENT'" class="primary-button" type="button" :disabled="paymentBusy" @click="startPayment(order)">去支付</button><button v-if="['PENDING_PAYMENT','CONFIRMED'].includes(order.status)" class="danger-button" type="button" @click="cancelOrder(order)">取消订单</button><button v-if="order.status === 'COMPLETED' && !reviewedOrders.has(order.orderNo)" class="secondary-button" type="button" @click="openReview(order)">去评价</button></div></div></article></div>
           <div v-if="cancelResult" class="result-banner success-result"><strong>订单已取消</strong><span>{{ cancelResult.refundAmount && Number(cancelResult.refundAmount) > 0 ? `已记录模拟退款 ¥${Number(cancelResult.refundAmount).toLocaleString()}` : '本订单未产生退款' }}</span></div>
+          <nav v-if="orderPageCount > 1" class="order-pagination" aria-label="订单分页">
+            <button class="secondary-button" type="button" :disabled="pageBusy || orderPage <= 1" @click="orderPage--; loadOrders()">上一页</button>
+            <span>第 {{ orderPage }} / {{ orderPageCount }} 页</span>
+            <button class="secondary-button" type="button" :disabled="pageBusy || orderPage >= orderPageCount" @click="orderPage++; loadOrders()">下一页</button>
+          </nav>
         </template>
 
         <template v-else-if="page === 'notifications'">
